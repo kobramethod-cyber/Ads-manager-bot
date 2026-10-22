@@ -11,13 +11,37 @@ except RuntimeError:
 import os
 import logging
 from flask import Flask
-from pyrogram import Client, filters
+from pyrogram import Client, filters, idle
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery, InputMediaPhoto
 from pyrogram.errors import SessionPasswordNeeded, PhoneCodeInvalid, FloodWait, RPCError
 from pyrogram.raw.functions.messages import GetDialogs
 from pyrogram.raw.functions.account import UpdateProfile
 from pyrogram.raw.types import InputPeerEmpty
 from motor.motor_asyncio import AsyncIOMotorClient
+
+# Coloured button indicators (Pyrogram MTProto does not expose Bot API
+# button background styles). All existing button actions are preserved.
+TelegramInlineKeyboardMarkup = InlineKeyboardMarkup
+BUTTON_COLOUR_SEQUENCE = ("🟢", "🔵", "🔴")
+
+
+class InlineKeyboardMarkup(TelegramInlineKeyboardMarkup):
+    def __init__(self, inline_keyboard):
+        coloured_rows = []
+        index = 0
+        for row in inline_keyboard:
+            coloured_row = []
+            for button in row:
+                marker = BUTTON_COLOUR_SEQUENCE[index % len(BUTTON_COLOUR_SEQUENCE)]
+                index += 1
+                # Pyrogram buttons are mutable; modify only the displayed label.
+                # Callback data, URLs and other properties remain untouched.
+                if not button.text.startswith(("🟢 ", "🔵 ", "🔴 ")):
+                    button.text = f"{marker} {button.text}"
+                coloured_row.append(button)
+            coloured_rows.append(coloured_row)
+        super().__init__(coloured_rows)
+
 
 # Enable logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -1034,35 +1058,57 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
 
 # --- Startup Worker Recovery Hook ---
 async def restore_active_workers():
-    await asyncio.sleep(3)
+    """Start saved campaigns for every user with a hosted account and ad.
+
+    Called explicitly after bot.start(), so recovery does not depend on an
+    incoming Telegram update. A manual Stop remains effective until restart.
+    """
+    started = 0
+    skipped = 0
     try:
-        cursor = settings_col.find({"ad_status": "Running 🚀"})
-        async for setting in cursor:
-            user_id = setting.get("user_id")
-            if user_id and user_id not in active_workers:
-                acc_exists = await accounts_col.find_one({"user_id": user_id})
-                if acc_exists:
-                    task = asyncio.create_task(account_worker(bot, user_id))
-                    active_workers[user_id] = task
-                    logger.info(f"Restored active background worker for user {user_id} upon startup.")
-    except Exception as e:
-        logger.error(f"Error restoring active workers: {e}")
+        cursor = accounts_col.aggregate([{"$group": {"_id": "$user_id"}}])
+        async for entry in cursor:
+            user_id = entry.get("_id")
+            if not isinstance(user_id, int):
+                skipped += 1
+                continue
+            ad = await ads_col.find_one({"user_id": user_id})
+            if not ad or not ad.get("text"):
+                skipped += 1
+                continue
+            task = active_workers.get(user_id)
+            if task is not None and not task.done():
+                continue
+            await settings_col.update_one(
+                {"user_id": user_id},
+                {"$set": {"ad_status": "Running 🚀"}},
+                upsert=True,
+            )
+            active_workers[user_id] = asyncio.create_task(account_worker(bot, user_id))
+            started += 1
+        logger.info("Startup auto-run: started %s campaigns, skipped %s users", started, skipped)
+    except Exception:
+        logger.exception("Error during startup auto-run recovery")
+
 
 # --- Main Entry Point ---
-if __name__ == "__main__":
+async def main():
     import threading
-    flask_thread = threading.Thread(target=run_flask)
-    flask_thread.daemon = True
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
     flask_thread.start()
-    
-    @bot.on_raw_update()
-    async def startup_hook(client, update, users, chats):
-        try:
-            if not globals().get("worker_restored", False):
-                globals()["worker_restored"] = True
-                asyncio.create_task(restore_active_workers())
-        except Exception:
-            pass
 
     print("Bot is starting...")
-    bot.run()
+    await bot.start()
+    try:
+        await restore_active_workers()
+        await idle()
+    finally:
+        for task in active_workers.values():
+            task.cancel()
+        if active_workers:
+            await asyncio.gather(*active_workers.values(), return_exceptions=True)
+        await bot.stop()
+
+
+if __name__ == "__main__":
+    asyncio.get_event_loop().run_until_complete(main())
