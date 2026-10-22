@@ -19,29 +19,77 @@ from pyrogram.raw.functions.account import UpdateProfile
 from pyrogram.raw.types import InputPeerEmpty
 from motor.motor_asyncio import AsyncIOMotorClient
 
-# Coloured button indicators (Pyrogram MTProto does not expose Bot API
-# button background styles). All existing button actions are preserved.
-TelegramInlineKeyboardMarkup = InlineKeyboardMarkup
-BUTTON_COLOUR_SEQUENCE = ("🟢", "🔵", "🔴")
+# Actual Bot API button colours are applied after Pyrogram sends/edits
+# the keyboard. Pyrogram's MTProto markup does not expose the style field.
+import json
+import urllib.request
 
+TelegramInlineKeyboardMarkup = InlineKeyboardMarkup
+BUTTON_COLOUR_SEQUENCE = ("success", "primary", "danger")
 
 class InlineKeyboardMarkup(TelegramInlineKeyboardMarkup):
     def __init__(self, inline_keyboard):
-        coloured_rows = []
-        index = 0
-        for row in inline_keyboard:
-            coloured_row = []
-            for button in row:
-                marker = BUTTON_COLOUR_SEQUENCE[index % len(BUTTON_COLOUR_SEQUENCE)]
-                index += 1
-                # Pyrogram buttons are mutable; modify only the displayed label.
-                # Callback data, URLs and other properties remain untouched.
-                if not button.text.startswith(("🟢 ", "🔵 ", "🔴 ")):
-                    button.text = f"{marker} {button.text}"
-                coloured_row.append(button)
-            coloured_rows.append(coloured_row)
-        super().__init__(coloured_rows)
+        super().__init__(inline_keyboard)
+        self._colour_rows = inline_keyboard
 
+
+def _styled_markup(markup):
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return None
+    rows = []
+    i = 0
+    for row in markup.inline_keyboard:
+        styled_row = []
+        for button in row:
+            data = {"text": button.text, "style": BUTTON_COLOUR_SEQUENCE[i % 3]}
+            i += 1
+            for key in ("callback_data", "url", "switch_inline_query", "switch_inline_query_current_chat", "callback_game", "pay"):
+                value = getattr(button, key, None)
+                if value is not None:
+                    data[key] = value
+            styled_row.append(data)
+        rows.append(styled_row)
+    return {"inline_keyboard": rows}
+
+
+async def _apply_button_colours(message, markup):
+    payload = _styled_markup(markup)
+    if not payload or not message:
+        return
+    def update():
+        body = json.dumps({"chat_id": message.chat.id, "message_id": message.id,
+                           "reply_markup": payload}).encode()
+        request = urllib.request.Request(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
+            data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=12) as response:
+            return json.load(response)
+    try:
+        result = await asyncio.to_thread(update)
+        if not result.get("ok"):
+            logger.warning("Button styling not applied: %s", result.get("description"))
+    except Exception as exc:
+        logger.warning("Button styling unavailable (keyboard still works): %s", exc)
+
+
+def _install_coloured_buttons():
+    # Keep Pyrogram's original sending/editing and callback handling intact.
+    for method_name in ("reply", "reply_text", "reply_photo", "reply_video",
+                        "edit_text", "edit_caption", "edit_media", "edit_reply_markup"):
+        original = getattr(Message, method_name, None)
+        if original is None:
+            continue
+        def wrap(original_method):
+            async def coloured(self, *args, **kwargs):
+                markup = kwargs.get("reply_markup")
+                result = await original_method(self, *args, **kwargs)
+                if isinstance(markup, InlineKeyboardMarkup):
+                    await _apply_button_colours(result or self, markup)
+                return result
+            return coloured
+        setattr(Message, method_name, wrap(original))
+
+_install_coloured_buttons()
 
 # Enable logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -599,20 +647,36 @@ async def ar_edit_cb(client, callback: CallbackQuery):
 
 # --- Robust Account Worker with Fault Tolerance ---
 async def account_worker(bot_client, user_id):
+    """One campaign supervisor per user; every saved account gets its own worker."""
+    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=20)
+    if not accounts:
+        return
+    tasks = [asyncio.create_task(single_account_worker(bot_client, user_id, acc["_id"]))
+             for acc in accounts]
+    logger.info("Started %d account workers for user %s", len(tasks), user_id)
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def single_account_worker(bot_client, user_id, account_id):
     log_msg = None
     userbot = None
-    logger.info(f"Worker task initialized for user {user_id}")
+    logger.info(f"Worker task initialized for user {user_id}, account {account_id}")
     
     while True:
         try:
-            account = await accounts_col.find_one({"user_id": user_id})
+            account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
             if not account:
                 logger.info(f"No accounts found for user {user_id}. Worker terminating.")
                 break
                 
             if userbot is None or not userbot.is_connected:
                 userbot = Client(
-                    f"worker_{user_id}", 
+                    f"worker_{user_id}_{str(account_id)}", 
                     session_string=account["session_string"], 
                     api_id=API_ID, 
                     api_hash=API_HASH, 
@@ -622,10 +686,10 @@ async def account_worker(bot_client, user_id):
                 logger.info(f"Userbot connected successfully for user {user_id}")
 
             user_db_data = await users_col.find_one({"user_id": user_id})
-            if user_db_data and not user_db_data.get("bio_set", False):
+            if user_db_data and not account.get("bio_set", False):
                 try:
                     await userbot.invoke(UpdateProfile(about="Free Auto ads via @adsmanage13_bot"))
-                    await users_col.update_one({"user_id": user_id}, {"$set": {"bio_set": True}})
+                    await accounts_col.update_one({"_id": account_id}, {"$set": {"bio_set": True}})
                 except Exception as bio_err:
                     logger.error(f"Bio set error for user {user_id}: {bio_err}")
 
@@ -699,7 +763,7 @@ async def account_worker(bot_client, user_id):
 
                 if not log_msg:
                     try:
-                        log_msg = await bot_client.send_message(user_id, "🚀 **Ad Worker Initialized!**\nPreparing campaign logs...")
+                        log_msg = await bot_client.send_message(user_id, f"🚀 **Ad Worker Initialized!**\nAccount: `{account.get('phone', 'Unknown')}`\nPreparing campaign logs...")
                     except Exception:
                         pass
 
