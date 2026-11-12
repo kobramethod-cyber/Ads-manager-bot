@@ -249,6 +249,7 @@ async def show_dashboard(message_or_query, edit=False):
         [InlineKeyboardButton("👤 Manage Accounts", callback_data="manage_accounts"), InlineKeyboardButton("📢 Set Advertisement", callback_data="set_ad")],
         [InlineKeyboardButton("⏰ Interval & Delay", callback_data="set_interval")],
         [InlineKeyboardButton("👋 Set Welcome Message", callback_data="set_welcome")],
+        [InlineKeyboardButton("⚙️ Profile Settings", callback_data="profile_settings")],
         [InlineKeyboardButton("🤖 Auto Reply Settings", callback_data="auto_reply")],
         [InlineKeyboardButton("▶️ Run Ads", callback_data="run_ads"), InlineKeyboardButton("⏹ Stop Ads", callback_data="stop_ads")],
         [InlineKeyboardButton("ℹ️ About Bot", callback_data="about_bot")]
@@ -347,6 +348,93 @@ async def set_welcome_cb(client, callback: CallbackQuery):
 @bot.on_message(filters.private & (filters.text | filters.photo | filters.video))
 async def unified_text_handler(client, message: Message):
     user_id = message.from_user.id
+
+    # Profile updates and advertisement content are accepted as the next message.
+    session = temp_sessions.get(user_id, {})
+    step = session.get("step")
+
+    if step == "waiting_ad_content":
+        ad_doc = {"user_id": user_id}
+        if message.photo:
+            ad_doc.update({"type": "photo", "file_id": message.photo.file_id,
+                           "caption": message.caption or "", "text": message.caption or ""})
+        elif message.video:
+            ad_doc.update({"type": "video", "file_id": message.video.file_id,
+                           "caption": message.caption or "", "text": message.caption or ""})
+        elif message.text:
+            ad_doc.update({"type": "text", "text": message.text, "caption": ""})
+        else:
+            await message.reply("❌ Please send text, a photo, or a video.")
+            return
+        await ads_col.update_one({"user_id": user_id}, {"$set": ad_doc}, upsert=True)
+        temp_sessions.pop(user_id, None)
+        await message.reply("✅ **Advertisement Saved Successfully!**")
+        await show_dashboard(message)
+        return
+
+    if step == "waiting_profile_name":
+        if not message.text or not message.text.strip():
+            await message.reply("❌ Please send valid text.")
+            return
+        account_id = session.get("account_id")
+        account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+        if not account:
+            temp_sessions.pop(user_id, None)
+            await message.reply("❌ Selected account was not found.")
+            return
+        userbot = Client(f"profile_edit_{user_id}_{str(account_id)}", api_id=API_ID,
+                         api_hash=API_HASH, session_string=account["session_string"], in_memory=True)
+        try:
+            await userbot.start()
+            me = await userbot.get_me()
+            new_name = message.text.strip()
+            await userbot.invoke(UpdateProfile(first_name=new_name, last_name=me.last_name or ""))
+            success_text = "✅ **Profile Name Updated Successfully!**"
+            temp_sessions.pop(user_id, None)
+            await message.reply(success_text)
+        except Exception as exc:
+            logger.exception("Profile update failed for user %s", user_id)
+            await message.reply(f"❌ Profile update failed: `{str(exc)[:250]}`")
+        finally:
+            try:
+                await userbot.stop()
+            except Exception:
+                pass
+        return
+
+    if step == "waiting_profile_photo":
+        if not message.photo:
+            await message.reply("❌ Please send a photo.")
+            return
+        account_id = session.get("account_id")
+        account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+        if not account:
+            temp_sessions.pop(user_id, None)
+            await message.reply("❌ Selected account was not found.")
+            return
+        userbot = Client(f"profile_photo_{user_id}_{str(account_id)}", api_id=API_ID,
+                         api_hash=API_HASH, session_string=account["session_string"], in_memory=True)
+        photo_path = f"/tmp/profile_{user_id}_{str(account_id)}.jpg"
+        try:
+            await userbot.start()
+            downloaded = await client.download_media(message, file_name=photo_path)
+            await userbot.set_profile_photo(photo=downloaded)
+            temp_sessions.pop(user_id, None)
+            await message.reply("✅ **Profile Photo Updated Successfully!**")
+        except Exception as exc:
+            logger.exception("Profile photo update failed for user %s", user_id)
+            await message.reply(f"❌ Profile photo update failed: `{str(exc)[:250]}`")
+        finally:
+            try:
+                await userbot.stop()
+            except Exception:
+                pass
+            try:
+                if os.path.exists(photo_path):
+                    os.remove(photo_path)
+            except Exception:
+                pass
+        return
     
     if user_id in admin_states:
         state = admin_states[user_id]
@@ -541,13 +629,6 @@ async def unified_text_handler(client, message: Message):
             await message.reply(f"❌ Password Error: {str(e)}\nStart over with /start")
             del temp_sessions[user_id]
 
-    elif state["step"] == "waiting_ad_text":
-        ad_text = message.text
-        await ads_col.update_one({"user_id": user_id}, {"$set": {"text": ad_text}}, upsert=True)
-        del temp_sessions[user_id]
-        await message.reply("✅ Advertisement Saved Successfully!")
-        await show_dashboard(message)
-
     elif state["step"] == "waiting_autoreply_text":
         ar_text = message.text
         await settings_col.update_one({"user_id": user_id}, {"$set": {"auto_reply_text": ar_text, "auto_reply": True}}, upsert=True)
@@ -559,11 +640,83 @@ async def unified_text_handler(client, message: Message):
         await show_dashboard(message)
 
 # --- Set Advertisement ---
-@bot.on_callback_query(filters.regex("set_ad"))
+@bot.on_callback_query(filters.regex("^set_ad$"))
 async def set_ad_cb(client, callback: CallbackQuery):
     user_id = callback.from_user.id
-    temp_sessions[user_id] = {"step": "waiting_ad_text"}
-    await callback.message.reply("Send advertisement text:")
+    temp_sessions[user_id] = {"step": "waiting_ad_content"}
+    await callback.message.reply(
+        "📢 **Send Your Advertisement**\n\n"
+        "Send any one: text, photo, or video.\n"
+        "Photo/video captions are saved automatically."
+    )
+    await callback.answer()
+
+
+# --- Profile Settings: select an account, then choose what to update ---
+@bot.on_callback_query(filters.regex(r"^profile_settings$"))
+async def profile_settings_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=20)
+    if not accounts:
+        await callback.answer("Add an account first.", show_alert=True)
+        return
+    rows = [[InlineKeyboardButton(f"📱 {a.get('phone', 'Account')}", callback_data=f"profacc_{a['_id']}")]
+            for a in accounts]
+    rows.append([InlineKeyboardButton("🔙 Back", callback_data="back_home")])
+    await callback.message.reply("⚙️ **Select account for profile settings:**",
+                                 reply_markup=InlineKeyboardMarkup(rows))
+    await callback.answer()
+
+
+@bot.on_callback_query(filters.regex(r"^profacc_"))
+async def profile_account_cb(client, callback: CallbackQuery):
+    user_id = callback.from_user.id
+    from bson import ObjectId
+    try:
+        account_id = ObjectId(callback.data.split("_", 1)[1])
+    except Exception:
+        await callback.answer("Invalid account.", show_alert=True)
+        return
+    account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+    if not account:
+        await callback.answer("Account not found.", show_alert=True)
+        return
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ Change Profile Name", callback_data=f"profname_{account_id}")],
+        [InlineKeyboardButton("🖼️ Change Profile Photo", callback_data=f"profphoto_{account_id}")],
+        [InlineKeyboardButton("🔙 Back", callback_data="profile_settings")]
+    ])
+    await callback.message.reply(f"⚙️ **Profile Settings**\nAccount: `{account.get('phone', 'Unknown')}`",
+                                 reply_markup=keyboard)
+    await callback.answer()
+
+
+async def _set_profile_wait_state(callback, step, prompt):
+    from bson import ObjectId
+    user_id = callback.from_user.id
+    try:
+        account_id = ObjectId(callback.data.split("_", 1)[1])
+    except Exception:
+        await callback.answer("Invalid account.", show_alert=True)
+        return
+    account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+    if not account:
+        await callback.answer("Account not found.", show_alert=True)
+        return
+    temp_sessions[user_id] = {"step": step, "account_id": account_id}
+    await callback.message.reply(prompt)
+    await callback.answer()
+
+
+@bot.on_callback_query(filters.regex(r"^profname_"))
+async def profile_name_cb(client, callback: CallbackQuery):
+    await _set_profile_wait_state(callback, "waiting_profile_name", "✏️ Send the new profile name:")
+
+
+@bot.on_callback_query(filters.regex(r"^profphoto_"))
+async def profile_photo_cb(client, callback: CallbackQuery):
+    await _set_profile_wait_state(callback, "waiting_profile_photo", "🖼️ Send the new profile photo:")
+
 
 # --- Interval & Delay Menu ---
 @bot.on_callback_query(filters.regex("set_interval"))
@@ -768,14 +921,35 @@ async def single_account_worker(bot_client, user_id, account_id):
                         pass
 
                 ad = await ads_col.find_one({"user_id": user_id})
-                if not ad:
+                if not ad or not (ad.get("text") or ad.get("file_id")):
                     if log_msg:
                         try:
-                            await log_msg.edit_text("❌ **Error:** Advertisement text missing!")
+                            await log_msg.edit_text("❌ **Error:** Advertisement is not set!")
                         except Exception:
                             pass
                     await asyncio.sleep(10)
                     continue
+
+                ad_type = ad.get("type", "text")
+                ad_media_path = None
+                if ad_type in ("photo", "video") and ad.get("file_id"):
+                    try:
+                        ad_media_path = await bot_client.download_media(
+                            ad["file_id"], file_name=f"/tmp/ad_{user_id}_{str(account_id)}"
+                        )
+                    except Exception as media_err:
+                        logger.error("Could not download saved ad media for user %s: %s", user_id, media_err)
+                        await asyncio.sleep(10)
+                        continue
+
+                async def send_saved_ad(target_chat_id):
+                    if ad_type == "photo" and ad_media_path:
+                        return await userbot.send_photo(target_chat_id, ad_media_path,
+                                                        caption=ad.get("caption", "") or None)
+                    if ad_type == "video" and ad_media_path:
+                        return await userbot.send_video(target_chat_id, ad_media_path,
+                                                        caption=ad.get("caption", "") or None)
+                    return await userbot.send_message(target_chat_id, ad.get("text", ""))
 
                 sent_count, failed_count = 0, 0
                 fetched_groups_info = ""
@@ -799,6 +973,12 @@ async def single_account_worker(bot_client, user_id, account_id):
                 dialog_count = len(chat_ids_to_target)
 
                 if dialog_count == 0:
+                    if ad_media_path:
+                        try:
+                            if os.path.exists(ad_media_path):
+                                os.remove(ad_media_path)
+                        except Exception:
+                            pass
                     if log_msg:
                         try:
                             await log_msg.edit_text("⏳ **Listening for active group chats...**")
@@ -815,14 +995,14 @@ async def single_account_worker(bot_client, user_id, account_id):
                         break
 
                     try:
-                        await userbot.send_message(chat_id, ad["text"])
+                        await send_saved_ad(chat_id)
                         sent_count += 1
                         fetched_groups_info += f"\n• {chat_title} ➔ Sent ✅"
                     except FloodWait as fw:
                         logger.warning(f"FloodWait encountered for user {user_id}: sleeping {fw.value}s")
                         await asyncio.sleep(fw.value)
                         try:
-                            await userbot.send_message(chat_id, ad["text"])
+                            await send_saved_ad(chat_id)
                             sent_count += 1
                             fetched_groups_info += f"\n• {chat_title} ➔ Sent ✅"
                         except Exception:
@@ -847,6 +1027,13 @@ async def single_account_worker(bot_client, user_id, account_id):
                             pass
                     
                     await asyncio.sleep(3)
+
+                if ad_media_path:
+                    try:
+                        if os.path.exists(ad_media_path):
+                            os.remove(ad_media_path)
+                    except Exception:
+                        pass
 
                 if stopped_midway:
                     if log_msg:
@@ -1137,7 +1324,7 @@ async def restore_active_workers():
                 skipped += 1
                 continue
             ad = await ads_col.find_one({"user_id": user_id})
-            if not ad or not ad.get("text"):
+            if not ad or not (ad.get("text") or ad.get("file_id")):
                 skipped += 1
                 continue
             task = active_workers.get(user_id)
