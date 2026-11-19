@@ -627,8 +627,32 @@ async def unified_text_handler(client, message: Message):
         await show_dashboard(message)
 
     elif state["step"] == "waiting_autoreply_text":
-        ar_text = message.text
-        await settings_col.update_one({"user_id": user_id}, {"$set": {"auto_reply_text": ar_text, "auto_reply": True}}, upsert=True)
+        # Accept plain text, photo + caption, or video + caption.
+        ar_text = message.caption or message.text or ""
+        ar_media_id = None
+        ar_media_type = None
+
+        if message.photo:
+            ar_media_id = message.photo.file_id
+            ar_media_type = "photo"
+        elif message.video:
+            ar_media_id = message.video.file_id
+            ar_media_type = "video"
+
+        if not ar_text.strip() and not ar_media_id:
+            await message.reply("❌ Send text, or a photo/video with an optional caption.")
+            return
+
+        await settings_col.update_one(
+            {"user_id": user_id},
+            {"$set": {
+                "auto_reply_text": ar_text,
+                "auto_reply_media_id": ar_media_id,
+                "auto_reply_media_type": ar_media_type,
+                "auto_reply": True
+            }},
+            upsert=True
+        )
         del temp_sessions[user_id]
         await message.reply("✅ Auto Reply Enabled & Message Saved!")
         if user_id not in active_workers or active_workers[user_id].done():
@@ -782,7 +806,13 @@ async def ar_disable_cb(client, callback: CallbackQuery):
 @bot.on_callback_query(filters.regex("ar_edit"))
 async def ar_edit_cb(client, callback: CallbackQuery):
     temp_sessions[callback.from_user.id] = {"step": "waiting_autoreply_text"}
-    await callback.message.reply("Send your auto-reply message text:")
+    await callback.message.reply(
+        "Send your auto-reply as:\n"
+        "• Text message, or\n"
+        "• Photo with caption, or\n"
+        "• Video with caption.\n\n"
+        "The media caption will be used as the auto-reply text."
+    )
 
 # --- Robust Account Worker with Fault Tolerance ---
 async def account_worker(bot_client, user_id):
@@ -881,9 +911,18 @@ async def single_account_worker(bot_client, user_id, account_id):
 
                     user_settings = await settings_col.find_one({"user_id": user_id})
                     if user_settings and user_settings.get("auto_reply", False):
-                        ar_text = user_settings.get("auto_reply_text")
-                        if ar_text:
+                        ar_text = user_settings.get("auto_reply_text") or ""
+                        ar_media_id = user_settings.get("auto_reply_media_id")
+                        ar_media_type = user_settings.get("auto_reply_media_type")
+
+                        if ar_media_id and ar_media_type == "photo":
+                            await message.reply_photo(photo=ar_media_id, caption=ar_text or None)
+                        elif ar_media_id and ar_media_type == "video":
+                            await message.reply_video(video=ar_media_id, caption=ar_text or None)
+                        elif ar_text:
                             await message.reply_text(ar_text)
+
+                        if ar_text or ar_media_id:
                             logger.info(f"Auto-reply triggered for userbot {userbot_id} to sender {sender_id}")
                 except Exception as e:
                     logger.error(f"Userbot DM Handler Error for user {user_id}: {e}")
