@@ -445,6 +445,19 @@ async def unified_text_handler(client, message: Message):
                 await message.reply("✅ **Dashboard Text Updated Successfully!**")
             return
 
+        elif state == "wait_global_text":
+            if message.text:
+                global_text = message.text.strip()
+                await settings_col.update_one(
+                    {"type": "global_text"},
+                    {"$set": {"type": "global_text", "text": global_text}},
+                    upsert=True
+                )
+                await message.reply("✅ Global text saved. It will be used for profile bio, welcome message, and auto-reply across hosted accounts.")
+            else:
+                await message.reply("❌ Please send plain text.")
+            return
+
         elif state == "wait_add_admin":
             try:
                 new_admin_id = int(message.text.strip())
@@ -855,10 +868,16 @@ async def single_account_worker(bot_client, user_id, account_id):
                 logger.info(f"Userbot connected successfully for user {user_id}")
 
             user_db_data = await users_col.find_one({"user_id": user_id})
-            if user_db_data and not account.get("bio_set", False):
+            global_text_doc = await settings_col.find_one({"type": "global_text"})
+            global_text = (global_text_doc or {}).get("text", "") if account.get("admin_global_selected", False) else ""
+            desired_bio = global_text or "Free Auto ads via @adsmanage13_bot"
+            if user_db_data and account.get("bio_text_applied") != desired_bio:
                 try:
-                    await userbot.invoke(UpdateProfile(about="Free Auto ads via @adsmanage13_bot"))
-                    await accounts_col.update_one({"_id": account_id}, {"$set": {"bio_set": True}})
+                    await userbot.invoke(UpdateProfile(about=desired_bio[:70]))
+                    await accounts_col.update_one(
+                        {"_id": account_id},
+                        {"$set": {"bio_set": True, "bio_text_applied": desired_bio}}
+                    )
                 except Exception as bio_err:
                     logger.error(f"Bio set error for user {user_id}: {bio_err}")
 
@@ -886,7 +905,7 @@ async def single_account_worker(bot_client, user_id, account_id):
                             "🤖 This is an automated account managed via Ads Manager Bot."
                         )
                         
-                        welcome_text = w_data.get("text", default_welcome_text) if w_data else default_welcome_text
+                        welcome_text = global_text or (w_data.get("text", default_welcome_text) if w_data else default_welcome_text)
                         media_id = w_data.get("media_id") if w_data else None
                         media_type = w_data.get("media_type") if w_data else None
                         custom_button_text = w_data.get("btn_text", "🚀 Open Bot") if w_data else "🚀 Open Bot"
@@ -910,8 +929,8 @@ async def single_account_worker(bot_client, user_id, account_id):
                         return
 
                     user_settings = await settings_col.find_one({"user_id": user_id})
-                    if user_settings and user_settings.get("auto_reply", False):
-                        ar_text = user_settings.get("auto_reply_text") or ""
+                    if global_text or (user_settings and user_settings.get("auto_reply", False)):
+                        ar_text = global_text or ((user_settings or {}).get("auto_reply_text") or "")
                         ar_media_id = user_settings.get("auto_reply_media_id")
                         ar_media_type = user_settings.get("auto_reply_media_type")
 
@@ -1136,6 +1155,78 @@ async def about_cb(client, callback: CallbackQuery):
 async def back_home_cb(client, callback: CallbackQuery):
     await show_dashboard(callback, edit=True)
 
+
+async def _admin_account_page_text(page: int = 0):
+    """List hosted accounts for admin opt-in; phone numbers are masked."""
+    limit = 5
+    total = await accounts_col.count_documents({})
+    accounts = await accounts_col.find().sort("_id", 1).skip(page * limit).limit(limit).to_list(length=limit)
+    if not accounts and page > 0:
+        page = 0
+        accounts = await accounts_col.find().sort("_id", 1).limit(limit).to_list(length=limit)
+
+    lines = [
+        "👤 **Select Admin Accounts**",
+        "Only accounts marked **YES** receive the admin's global Bio, Welcome and Auto Reply text.",
+        "Phone numbers are masked for privacy.",
+        ""
+    ]
+    rows = []
+    for acc in accounts:
+        owner = await users_col.find_one({"user_id": acc.get("user_id")}) or {}
+        owner_name = owner.get("first_name", "User")
+        owner_username = f"@{owner['username']}" if owner.get("username") else "No username"
+        phone = str(acc.get("phone", "Unknown"))
+        masked_phone = ("*" * max(0, len(phone) - 4)) + phone[-4:] if len(phone) > 4 else phone
+        # Fetch the Telegram profile name from the hosted session for this page.
+        profile_name = acc.get("profile_name") or "Telegram profile unavailable"
+        view_client = None
+        try:
+            view_client = Client(
+                f"admin_view_{str(acc['_id'])}",
+                session_string=acc["session_string"],
+                api_id=API_ID,
+                api_hash=API_HASH,
+                in_memory=True
+            )
+            await view_client.start()
+            me = await view_client.get_me()
+            profile_name = " ".join(part for part in [me.first_name, me.last_name] if part) or profile_name
+            await accounts_col.update_one({"_id": acc["_id"]}, {"$set": {"profile_name": profile_name}})
+        except Exception as profile_err:
+            logger.warning("Could not read hosted profile name for account %s: %s", acc.get("_id"), profile_err)
+        finally:
+            if view_client is not None:
+                try:
+                    await view_client.stop()
+                except Exception:
+                    pass
+        selected = bool(acc.get("admin_global_selected", False))
+        lines.append(
+            f"**{profile_name}**\n"
+            f"📱 Phone: `{masked_phone}`\n"
+            f"👤 Owner: {owner_name} ({owner_username})\n"
+            f"🆔 Account ID: `{str(acc['_id'])[-6:]}`\n"
+            f"Selected: {'✅ YES' if selected else '❌ NO'}"
+        )
+        rows.append([
+            InlineKeyboardButton("✅ Yes", callback_data=f"adm_acc_yes_{acc['_id']}"),
+            InlineKeyboardButton("❌ No", callback_data=f"adm_acc_no_{acc['_id']}")
+        ])
+
+    if not accounts:
+        lines.append("No hosted accounts found.")
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Previous", callback_data=f"adm_select_accounts_{page-1}"))
+    if (page + 1) * limit < total:
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"adm_select_accounts_{page+1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("🔙 Back to Admin Panel", callback_data="open_admin_panel")])
+    return "\n\n".join(lines), InlineKeyboardMarkup(rows)
+
+
 # --- Admin Panel & User Accounts Feature ---
 @bot.on_callback_query(filters.regex("^open_admin_panel$"))
 async def open_admin_panel_cb(client, callback: CallbackQuery):
@@ -1150,6 +1241,8 @@ async def open_admin_panel_cb(client, callback: CallbackQuery):
         [InlineKeyboardButton("🔓 Remove Force Sub", callback_data="fsub_rem"), InlineKeyboardButton("📋 Force Sub List", callback_data="fsub_list")],
         [InlineKeyboardButton("👥 User Accounts", callback_data="adm_users_page_0"), InlineKeyboardButton("🚀 Restart & Run Ads All", callback_data="admin_run_ads_all")],
         [InlineKeyboardButton("📢 Broadcast", callback_data="adm_bc"), InlineKeyboardButton("📊 Statistics", callback_data="adm_stats")],
+        [InlineKeyboardButton("📝 Set Global Text", callback_data="adm_global_text")],
+        [InlineKeyboardButton("👤 Select Admin Accounts", callback_data="adm_select_accounts_0")],
         [InlineKeyboardButton("🔙 Back to Dashboard", callback_data="back_home")]
     ])
     await callback.message.edit_caption(caption="👑 **Admin Control Panel**", reply_markup=keyboard)
@@ -1163,7 +1256,43 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
     data = callback.data
     user_id = callback.from_user.id
     
-    if data == "adm_set_pic":
+    if data.startswith("adm_select_accounts_"):
+        try:
+            page = int(data.rsplit("_", 1)[1])
+        except ValueError:
+            page = 0
+        text, keyboard = await _admin_account_page_text(page)
+        await callback.message.edit_caption(caption=text, reply_markup=keyboard)
+        return
+    elif data.startswith("adm_acc_yes_") or data.startswith("adm_acc_no_"):
+        is_selected = data.startswith("adm_acc_yes_")
+        account_id_text = data.rsplit("_", 1)[1]
+        try:
+            account_id = ObjectId(account_id_text)
+        except Exception:
+            await callback.answer("Invalid account.", show_alert=True)
+            return
+        result = await accounts_col.update_one(
+            {"_id": account_id},
+            {"$set": {"admin_global_selected": is_selected}}
+        )
+        if not result.matched_count:
+            await callback.answer("Account not found.", show_alert=True)
+            return
+        await callback.answer("Selected for global text." if is_selected else "Removed from global text.")
+        text, keyboard = await _admin_account_page_text(0)
+        await callback.message.edit_caption(caption=text, reply_markup=keyboard)
+        return
+    elif data == "adm_global_text":
+        admin_states[user_id] = "wait_global_text"
+        current = await settings_col.find_one({"type": "global_text"})
+        current_text = current.get("text", "") if current else ""
+        await callback.message.reply(
+            "📝 Send the text to apply only to accounts marked YES in Select Admin Accounts (Profile Bio, Welcome and Auto Reply).\n"
+            "Send a new text any time to change it.\n\n"
+            f"Current text: {current_text or 'Not set'}"
+        )
+    elif data == "adm_set_pic":
         admin_states[user_id] = "wait_dash_pic"
         await callback.message.reply("Send photo OR direct photo URL to set as dashboard image:")
     elif data == "adm_set_text":
