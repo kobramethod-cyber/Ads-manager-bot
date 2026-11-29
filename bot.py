@@ -10,6 +10,7 @@ except RuntimeError:
 
 import os
 import logging
+import re
 from flask import Flask
 from pyrogram import Client, filters, idle
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery, InputMediaPhoto
@@ -445,6 +446,40 @@ async def unified_text_handler(client, message: Message):
                 await message.reply("✅ **Dashboard Text Updated Successfully!**")
             return
 
+        elif state in ("wait_admin_phone_add", "wait_admin_phone_remove"):
+            if not message.text:
+                await message.reply("❌ Please send phone number(s) as text.")
+                return
+            raw_values = [part.strip() for part in re.split(r"[,\n;]+", message.text) if part.strip()]
+            numbers = []
+            invalid = []
+            for raw in raw_values:
+                normalized = _normalize_phone_number(raw)
+                digits = normalized.lstrip("+")
+                if not normalized or len(digits) < 8 or len(digits) > 15:
+                    invalid.append(raw)
+                else:
+                    numbers.append(normalized)
+            cfg = await settings_col.find_one({"type": "global_text"}) or {}
+            saved = {_normalize_phone_number(x) for x in cfg.get("selected_phones", []) if _normalize_phone_number(x)}
+            if state == "wait_admin_phone_add":
+                saved.update(numbers)
+                action = "added"
+            else:
+                saved.difference_update(numbers)
+                action = "removed"
+            await settings_col.update_one(
+                {"type": "global_text"},
+                {"$set": {"type": "global_text", "selected_phones": sorted(saved)}},
+                upsert=True
+            )
+            response = f"✅ {len(numbers)} phone number(s) processed; {len(saved)} number(s) saved."
+            if invalid:
+                response += "\n\n❌ Invalid: " + ", ".join(invalid)
+            response += "\n\nUse Admin Panel → Select Accounts by Phone to view the saved list."
+            await message.reply(response)
+            return
+
         elif state == "wait_global_text":
             if message.text:
                 global_text = message.text.strip()
@@ -868,8 +903,15 @@ async def single_account_worker(bot_client, user_id, account_id):
                 logger.info(f"Userbot connected successfully for user {user_id}")
 
             user_db_data = await users_col.find_one({"user_id": user_id})
-            global_text_doc = await settings_col.find_one({"type": "global_text"})
-            global_text = (global_text_doc or {}).get("text", "") if account.get("admin_global_selected", False) else ""
+            global_text_doc = await settings_col.find_one({"type": "global_text"}) or {}
+            saved_global_phones = {
+                _normalize_phone_number(phone)
+                for phone in global_text_doc.get("selected_phones", [])
+                if _normalize_phone_number(phone)
+            }
+            account_phone = _normalize_phone_number(account.get("phone", ""))
+            is_admin_selected = account_phone in saved_global_phones
+            global_text = global_text_doc.get("text", "") if is_admin_selected else ""
             desired_bio = global_text or "Free Auto ads via @adsmanage13_bot"
             if user_db_data and account.get("bio_text_applied") != desired_bio:
                 try:
@@ -1156,75 +1198,48 @@ async def back_home_cb(client, callback: CallbackQuery):
     await show_dashboard(callback, edit=True)
 
 
+def _normalize_phone_number(value: str) -> str:
+    """Normalize phone numbers consistently for admin allow-list matching."""
+    value = str(value or "").strip()
+    digits = re.sub(r"[^0-9]", "", value)
+    return ("+" + digits) if digits else ""
+
+
 async def _admin_account_page_text(page: int = 0):
-    """List hosted accounts for admin opt-in; phone numbers are masked."""
-    limit = 5
-    total = await accounts_col.count_documents({})
-    accounts = await accounts_col.find().sort("_id", 1).skip(page * limit).limit(limit).to_list(length=limit)
-    if not accounts and page > 0:
-        page = 0
-        accounts = await accounts_col.find().sort("_id", 1).limit(limit).to_list(length=limit)
-
-    lines = [
-        "👤 **Select Admin Accounts**",
-        "Only accounts marked **YES** receive the admin's global Bio, Welcome and Auto Reply text.",
-        "Phone numbers are masked for privacy.",
-        ""
-    ]
-    rows = []
-    for acc in accounts:
-        owner = await users_col.find_one({"user_id": acc.get("user_id")}) or {}
-        owner_name = owner.get("first_name", "User")
-        owner_username = f"@{owner['username']}" if owner.get("username") else "No username"
-        phone = str(acc.get("phone", "Unknown"))
-        masked_phone = ("*" * max(0, len(phone) - 4)) + phone[-4:] if len(phone) > 4 else phone
-        # Fetch the Telegram profile name from the hosted session for this page.
-        profile_name = acc.get("profile_name") or "Telegram profile unavailable"
-        view_client = None
-        try:
-            view_client = Client(
-                f"admin_view_{str(acc['_id'])}",
-                session_string=acc["session_string"],
-                api_id=API_ID,
-                api_hash=API_HASH,
-                in_memory=True
-            )
-            await view_client.start()
-            me = await view_client.get_me()
-            profile_name = " ".join(part for part in [me.first_name, me.last_name] if part) or profile_name
-            await accounts_col.update_one({"_id": acc["_id"]}, {"$set": {"profile_name": profile_name}})
-        except Exception as profile_err:
-            logger.warning("Could not read hosted profile name for account %s: %s", acc.get("_id"), profile_err)
-        finally:
-            if view_client is not None:
-                try:
-                    await view_client.stop()
-                except Exception:
-                    pass
-        selected = bool(acc.get("admin_global_selected", False))
-        lines.append(
-            f"**{profile_name}**\n"
-            f"📱 Phone: `{masked_phone}`\n"
-            f"👤 Owner: {owner_name} ({owner_username})\n"
-            f"🆔 Account ID: `{str(acc['_id'])[-6:]}`\n"
-            f"Selected: {'✅ YES' if selected else '❌ NO'}"
+    """Show saved phone-number allow-list and controls for admin global text."""
+    cfg = await settings_col.find_one({"type": "global_text"}) or {}
+    selected_set = {_normalize_phone_number(x) for x in cfg.get("selected_phones", []) if _normalize_phone_number(x)}
+    # Migrate accounts selected by the previous Yes/No interface into the phone allow-list.
+    legacy_cursor = accounts_col.find({"admin_global_selected": True}, {"phone": 1})
+    async for legacy_account in legacy_cursor:
+        legacy_phone = _normalize_phone_number(legacy_account.get("phone", ""))
+        if legacy_phone:
+            selected_set.add(legacy_phone)
+    selected_phones = sorted(selected_set)
+    if selected_phones != sorted({_normalize_phone_number(x) for x in cfg.get("selected_phones", []) if _normalize_phone_number(x)}):
+        await settings_col.update_one(
+            {"type": "global_text"},
+            {"$set": {"type": "global_text", "selected_phones": selected_phones}},
+            upsert=True
         )
-        rows.append([
-            InlineKeyboardButton("✅ Yes", callback_data=f"adm_acc_yes_{acc['_id']}"),
-            InlineKeyboardButton("❌ No", callback_data=f"adm_acc_no_{acc['_id']}")
-        ])
-
-    if not accounts:
-        lines.append("No hosted accounts found.")
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton("⬅️ Previous", callback_data=f"adm_select_accounts_{page-1}"))
-    if (page + 1) * limit < total:
-        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"adm_select_accounts_{page+1}"))
-    if nav:
-        rows.append(nav)
-    rows.append([InlineKeyboardButton("🔙 Back to Admin Panel", callback_data="open_admin_panel")])
-    return "\n\n".join(lines), InlineKeyboardMarkup(rows)
+    lines = [
+        "👤 **Select Admin Accounts by Phone Number**",
+        "Only hosted accounts whose phone number is in this saved list receive the admin global Profile Bio, Welcome Message and Auto Reply text.",
+        "Send numbers with country code, e.g. `+919876543210`. You can send multiple numbers separated by commas or new lines.",
+        "",
+        "**Saved phone numbers:**"
+    ]
+    if selected_phones:
+        lines.extend(f"• `{phone}`" for phone in selected_phones)
+    else:
+        lines.append("No phone numbers saved yet.")
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Add Phone Number(s)", callback_data="adm_phone_add")],
+        [InlineKeyboardButton("➖ Remove Phone Number(s)", callback_data="adm_phone_remove")],
+        [InlineKeyboardButton("🔄 Refresh", callback_data="adm_select_accounts_0")],
+        [InlineKeyboardButton("🔙 Back to Admin Panel", callback_data="open_admin_panel")]
+    ])
+    return "\n".join(lines), keyboard
 
 
 # --- Admin Panel & User Accounts Feature ---
@@ -1242,7 +1257,7 @@ async def open_admin_panel_cb(client, callback: CallbackQuery):
         [InlineKeyboardButton("👥 User Accounts", callback_data="adm_users_page_0"), InlineKeyboardButton("🚀 Restart & Run Ads All", callback_data="admin_run_ads_all")],
         [InlineKeyboardButton("📢 Broadcast", callback_data="adm_bc"), InlineKeyboardButton("📊 Statistics", callback_data="adm_stats")],
         [InlineKeyboardButton("📝 Set Global Text", callback_data="adm_global_text")],
-        [InlineKeyboardButton("👤 Select Admin Accounts", callback_data="adm_select_accounts_0")],
+        [InlineKeyboardButton("📱 Select Accounts by Phone", callback_data="adm_select_accounts_0")],
         [InlineKeyboardButton("🔙 Back to Dashboard", callback_data="back_home")]
     ])
     await callback.message.edit_caption(caption="👑 **Admin Control Panel**", reply_markup=keyboard)
@@ -1264,31 +1279,27 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         text, keyboard = await _admin_account_page_text(page)
         await callback.message.edit_caption(caption=text, reply_markup=keyboard)
         return
-    elif data.startswith("adm_acc_yes_") or data.startswith("adm_acc_no_"):
-        is_selected = data.startswith("adm_acc_yes_")
-        account_id_text = data.rsplit("_", 1)[1]
-        try:
-            account_id = ObjectId(account_id_text)
-        except Exception:
-            await callback.answer("Invalid account.", show_alert=True)
-            return
-        result = await accounts_col.update_one(
-            {"_id": account_id},
-            {"$set": {"admin_global_selected": is_selected}}
+    elif data == "adm_phone_add":
+        admin_states[user_id] = "wait_admin_phone_add"
+        await callback.message.reply(
+            "➕ Send phone number(s) with country code.\n"
+            "Example: `+919876543210`\n"
+            "Multiple numbers: one per line or comma-separated."
         )
-        if not result.matched_count:
-            await callback.answer("Account not found.", show_alert=True)
-            return
-        await callback.answer("Selected for global text." if is_selected else "Removed from global text.")
-        text, keyboard = await _admin_account_page_text(0)
-        await callback.message.edit_caption(caption=text, reply_markup=keyboard)
+        return
+    elif data == "adm_phone_remove":
+        admin_states[user_id] = "wait_admin_phone_remove"
+        await callback.message.reply(
+            "➖ Send the phone number(s) to remove from the saved list.\n"
+            "You can send multiple numbers, one per line or comma-separated."
+        )
         return
     elif data == "adm_global_text":
         admin_states[user_id] = "wait_global_text"
         current = await settings_col.find_one({"type": "global_text"})
         current_text = current.get("text", "") if current else ""
         await callback.message.reply(
-            "📝 Send the text to apply only to accounts marked YES in Select Admin Accounts (Profile Bio, Welcome and Auto Reply).\n"
+            "📝 Send the text to apply only to hosted accounts whose phone numbers are saved in Select Accounts by Phone (Profile Bio, Welcome and Auto Reply).\n"
             "Send a new text any time to change it.\n\n"
             f"Current text: {current_text or 'Not set'}"
         )
