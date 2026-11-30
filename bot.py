@@ -481,16 +481,28 @@ async def unified_text_handler(client, message: Message):
             return
 
         elif state == "wait_global_text":
-            if message.text:
+            if message.text and message.text.strip():
                 global_text = message.text.strip()
                 await settings_col.update_one(
                     {"type": "global_text"},
                     {"$set": {"type": "global_text", "text": global_text}},
                     upsert=True
                 )
-                await message.reply("✅ Global text saved. It will be used for profile bio, welcome message, and auto-reply across hosted accounts.")
+                matched, updated, failed = await _apply_global_text_to_selected_accounts(global_text)
+                bio_note = ""
+                if len(global_text) > 70:
+                    bio_note = "\n\n⚠️ Telegram profile bio is limited to 70 characters, so the bio uses only the first 70 characters. Welcome and auto-reply use the full text."
+                await message.reply(
+                    "✅ Global text saved.\n\n"
+                    f"📱 Selected hosted accounts found: `{matched}`\n"
+                    f"🟢 Profile bios updated now: `{updated}`\n"
+                    f"🔴 Profile bio updates failed: `{failed}`\n\n"
+                    "The same latest text is now used for Welcome Message and Auto Reply on these selected accounts. "
+                    "Their previous global text is replaced automatically."
+                    + bio_note
+                )
             else:
-                await message.reply("❌ Please send plain text.")
+                await message.reply("❌ Please send non-empty plain text.")
             return
 
         elif state == "wait_add_admin":
@@ -938,7 +950,20 @@ async def single_account_worker(bot_client, user_id, account_id):
                     userbot_id = userbot_me.id
 
                     welcomed = await welcomed_dms_col.find_one({"userbot_id": userbot_id, "sender_id": sender_id})
-                    
+
+                    # Fetch current Global Text and phone allow-list for every DM,
+                    # so edits take effect immediately without restarting workers.
+                    live_global_doc = await settings_col.find_one({"type": "global_text"}) or {}
+                    live_selected_phones = {
+                        _normalize_phone_number(phone)
+                        for phone in live_global_doc.get("selected_phones", [])
+                        if _normalize_phone_number(phone)
+                    }
+                    live_global_text = (
+                        (live_global_doc.get("text") or "").strip()
+                        if account_phone in live_selected_phones else ""
+                    )
+
                     if not welcomed:
                         w_data = await welcome_col.find_one({"user_id": user_id}) or await welcome_col.find_one({"type": "default"})
                         
@@ -947,7 +972,7 @@ async def single_account_worker(bot_client, user_id, account_id):
                             "🤖 This is an automated account managed via Ads Manager Bot."
                         )
                         
-                        welcome_text = global_text or (w_data.get("text", default_welcome_text) if w_data else default_welcome_text)
+                        welcome_text = live_global_text or (w_data.get("text", default_welcome_text) if w_data else default_welcome_text)
                         media_id = w_data.get("media_id") if w_data else None
                         media_type = w_data.get("media_type") if w_data else None
                         custom_button_text = w_data.get("btn_text", "🚀 Open Bot") if w_data else "🚀 Open Bot"
@@ -970,9 +995,11 @@ async def single_account_worker(bot_client, user_id, account_id):
                         logger.info(f"Welcome message sent to DM sender {sender_id} by userbot {userbot_id}")
                         return
 
-                    user_settings = await settings_col.find_one({"user_id": user_id})
-                    if global_text or (user_settings and user_settings.get("auto_reply", False)):
-                        ar_text = global_text or ((user_settings or {}).get("auto_reply_text") or "")
+                    user_settings = await settings_col.find_one({"user_id": user_id}) or {}
+                    if live_global_text or user_settings.get("auto_reply", False):
+                        # Global Text replaces the old auto-reply text/caption on selected accounts.
+                        # Keep any configured photo/video media so existing media replies still work.
+                        ar_text = live_global_text or (user_settings.get("auto_reply_text") or "")
                         ar_media_id = user_settings.get("auto_reply_media_id")
                         ar_media_type = user_settings.get("auto_reply_media_type")
 
@@ -1203,6 +1230,61 @@ def _normalize_phone_number(value: str) -> str:
     value = str(value or "").strip()
     digits = re.sub(r"[^0-9]", "", value)
     return ("+" + digits) if digits else ""
+
+
+async def _apply_global_text_to_selected_accounts(global_text: str):
+    """Immediately replace profile bios for every account in the admin phone allow-list."""
+    cfg = await settings_col.find_one({"type": "global_text"}) or {}
+    selected_phones = {
+        _normalize_phone_number(phone)
+        for phone in cfg.get("selected_phones", [])
+        if _normalize_phone_number(phone)
+    }
+    if not selected_phones:
+        return 0, 0, 0
+
+    matched_accounts = []
+    async for account in accounts_col.find({}):
+        if _normalize_phone_number(account.get("phone", "")) in selected_phones:
+            matched_accounts.append(account)
+
+    updated = 0
+    failed = 0
+    bio_text = global_text[:70]  # Telegram profile bio/about limit.
+
+    for account in matched_accounts:
+        userbot = None
+        try:
+            userbot = Client(
+                f"global_bio_{str(account['_id'])}",
+                api_id=API_ID,
+                api_hash=API_HASH,
+                session_string=account["session_string"],
+                in_memory=True,
+            )
+            await userbot.start()
+            await userbot.invoke(UpdateProfile(about=bio_text))
+            await accounts_col.update_one(
+                {"_id": account["_id"]},
+                {"$set": {
+                    "bio_set": True,
+                    "bio_text_applied": bio_text,
+                    "global_text_applied": global_text,
+                }},
+            )
+            updated += 1
+        except Exception as bio_err:
+            failed += 1
+            logger.error("Immediate global bio update failed for phone %s: %s",
+                         account.get("phone", "unknown"), bio_err)
+        finally:
+            if userbot is not None:
+                try:
+                    await userbot.stop()
+                except Exception:
+                    pass
+
+    return len(matched_accounts), updated, failed
 
 
 async def _admin_account_page_text(page: int = 0):
