@@ -1518,6 +1518,11 @@ async def _collect_server_sample():
     previous_time = state.get("last_sample_at")
     rx_previous = int(previous.get("rx", rx_now))
     tx_previous = int(previous.get("tx", tx_now))
+
+    # MongoDB may return a UTC datetime without tzinfo when tz_aware is disabled.
+    # Normalize it to UTC before subtracting from the timezone-aware current time.
+    if previous_time and previous_time.tzinfo is None:
+        previous_time = previous_time.replace(tzinfo=timezone.utc)
     elapsed = max(1.0, (now - previous_time).total_seconds()) if previous_time else 0.0
 
     # If OS counters reset during reboot, count the new counter value instead
