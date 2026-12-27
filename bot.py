@@ -137,6 +137,60 @@ active_workers = {}
 temp_sessions = {}
 admin_states = {}
 
+# Permanently frozen, deleted, or revoked Telegram sessions are removed
+# from the hosted-account database and every phone-based selection.
+DEAD_ACCOUNT_ERROR_NAMES = {
+    "USERDEACTIVATED", "USERDEACTIVATEDBAN", "AUTHKEYUNREGISTERED",
+    "SESSIONREVOKED", "AUTHKEYDUPLICATED", "PHONENUMBERBANNED",
+    "FROZENMETHODINVALID",
+}
+
+def _is_dead_account_error(error):
+    name = error.__class__.__name__.replace("_", "").upper()
+    message = str(error).upper().replace("_", " ")
+    known_messages = (
+        "USER DEACTIVATED", "USER DEACTIVATED BAN", "AUTH KEY UNREGISTERED",
+        "SESSION REVOKED", "AUTH KEY DUPLICATED", "PHONE NUMBER BANNED",
+        "FROZEN METHOD INVALID",
+    )
+    return name in DEAD_ACCOUNT_ERROR_NAMES or any(item in message for item in known_messages)
+
+async def _remove_dead_account(user_id, account_id, account, reason):
+    """Remove a permanently unusable Telegram account from all bot views."""
+    result = await accounts_col.delete_one({"_id": account_id, "user_id": user_id})
+    if not result.deleted_count:
+        return False
+
+    phone = account.get("phone", "") if account else ""
+    normalized_phone = _normalize_phone_number(phone)
+    if normalized_phone:
+        cfg = await settings_col.find_one({"type": "global_text"}) or {}
+        selected = [
+            value for value in cfg.get("selected_phones", [])
+            if _normalize_phone_number(value) != normalized_phone
+        ]
+        await settings_col.update_one(
+            {"type": "global_text"},
+            {"$set": {"type": "global_text", "selected_phones": selected}},
+            upsert=True,
+        )
+
+    logger.warning(
+        "Removed unusable Telegram account %s for user %s (%s): %s",
+        phone or account_id, user_id, account_id, reason
+    )
+    try:
+        await bot.send_message(
+            user_id,
+            f"🗑 **Account Removed Automatically**\n\n"
+            f"Account: `{phone or 'Unknown'}`\n"
+            "Reason: Telegram account is frozen, deleted, or its session is revoked.\n"
+            "It has been removed from all account lists and selections.",
+        )
+    except Exception:
+        pass
+    return True
+
 # Default Values
 DEFAULT_DASHBOARD_PIC = "https://telegra.ph/file/0b93892809e072d627c54.jpg"
 DEFAULT_DASHBOARD_TEXT = (
@@ -1013,9 +1067,16 @@ async def single_account_worker(bot_client, user_id, account_id):
                         if ar_text or ar_media_id:
                             logger.info(f"Auto-reply triggered for userbot {userbot_id} to sender {sender_id}")
                 except Exception as e:
-                    logger.error(f"Userbot DM Handler Error for user {user_id}: {e}")
+                    if _is_dead_account_error(e):
+                        await _remove_dead_account(user_id, account_id, account, e)
+                    else:
+                        logger.error(f"Userbot DM Handler Error for user {user_id}: {e}")
 
             while True:
+                account_still_saved = await accounts_col.find_one({"_id": account_id, "user_id": user_id}, {"_id": 1})
+                if not account_still_saved:
+                    logger.info("Account %s was removed; stopping its worker.", account_id)
+                    break
                 settings = await settings_col.find_one({"user_id": user_id})
                 if not settings:
                     await asyncio.sleep(5)
@@ -1057,7 +1118,13 @@ async def single_account_worker(bot_client, user_id, account_id):
                             else:
                                 chat_ids_to_target.add((int(f"-{chat.id}"), chat.title))
                 except Exception as raw_err:
+                    if _is_dead_account_error(raw_err):
+                        await _remove_dead_account(user_id, account_id, account, raw_err)
+                        break
                     logger.error(f"Raw MTProto dialog fetch error for user {user_id}: {raw_err}")
+
+                if not await accounts_col.find_one({"_id": account_id, "user_id": user_id}, {"_id": 1}):
+                    break
 
                 for g_id, g_title in discovered_groups:
                     chat_ids_to_target.add((g_id, g_title))
@@ -1075,6 +1142,10 @@ async def single_account_worker(bot_client, user_id, account_id):
 
                 stopped_midway = False
                 for chat_id, chat_title in chat_ids_to_target:
+                    account_still_saved = await accounts_col.find_one({"_id": account_id, "user_id": user_id}, {"_id": 1})
+                    if not account_still_saved:
+                        stopped_midway = True
+                        break
                     current_settings = await settings_col.find_one({"user_id": user_id})
                     if not current_settings or current_settings.get("ad_status") != "Running 🚀":
                         stopped_midway = True
@@ -1091,10 +1162,18 @@ async def single_account_worker(bot_client, user_id, account_id):
                             await userbot.send_message(chat_id, ad["text"])
                             sent_count += 1
                             fetched_groups_info += f"\n• {chat_title} ➔ Sent ✅"
-                        except Exception:
+                        except Exception as retry_err:
+                            if _is_dead_account_error(retry_err):
+                                await _remove_dead_account(user_id, account_id, account, retry_err)
+                                stopped_midway = True
+                                break
                             failed_count += 1
                             fetched_groups_info += f"\n• {chat_title} ➔ Failed ❌"
-                    except Exception:
+                    except Exception as send_err:
+                        if _is_dead_account_error(send_err):
+                            await _remove_dead_account(user_id, account_id, account, send_err)
+                            stopped_midway = True
+                            break
                         failed_count += 1
                         fetched_groups_info += f"\n• {chat_title} ➔ Failed ❌"
 
@@ -1148,6 +1227,9 @@ async def single_account_worker(bot_client, user_id, account_id):
                         break
 
         except Exception as worker_err:
+            if _is_dead_account_error(worker_err):
+                await _remove_dead_account(user_id, account_id, account, worker_err)
+                break
             logger.error(f"Worker crashed for user {user_id}: {worker_err}. Attempting auto-restart in 10 seconds...")
             await asyncio.sleep(10)
         finally:
@@ -1274,6 +1356,8 @@ async def _apply_global_text_to_selected_accounts(global_text: str):
             )
             updated += 1
         except Exception as bio_err:
+            if _is_dead_account_error(bio_err):
+                await _remove_dead_account(account.get("user_id"), account["_id"], account, bio_err)
             failed += 1
             logger.error("Immediate global bio update failed for phone %s: %s",
                          account.get("phone", "unknown"), bio_err)
