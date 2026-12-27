@@ -11,6 +11,9 @@ except RuntimeError:
 import os
 import logging
 import re
+import time
+import shutil
+from datetime import datetime, timezone
 from flask import Flask
 from pyrogram import Client, filters, idle
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery, InputMediaPhoto
@@ -131,6 +134,11 @@ forcesub_col = db["forcesub"]
 admins_col = db["admins"]
 welcome_col = db["welcome_msg"]
 welcomed_dms_col = db["welcomed_dms"]
+server_usage_col = db["server_usage"]
+server_snapshots_col = db["server_usage_snapshots"]
+server_monitor_task = None
+SERVER_MONITOR_INTERVAL = 300  # persist a sample every 5 minutes
+SERVER_BANDWIDTH_LIMIT_GB = float(os.environ.get("SERVER_BANDWIDTH_LIMIT_GB", "60"))
 
 # Active running tasks dictionary
 active_workers = {}
@@ -1408,6 +1416,257 @@ async def _admin_account_page_text(page: int = 0):
     return "\n".join(lines), keyboard
 
 
+
+
+# --- Persistent Server Monitor ---
+def _read_proc_stat():
+    """Return Linux CPU counters; no third-party monitoring package required."""
+    with open("/proc/stat", "r", encoding="utf-8") as f:
+        values = list(map(int, f.readline().split()[1:]))
+    idle = values[3] + (values[4] if len(values) > 4 else 0)
+    return sum(values), idle
+
+
+async def _cpu_percent():
+    try:
+        first_total, first_idle = _read_proc_stat()
+        await asyncio.sleep(0.35)
+        second_total, second_idle = _read_proc_stat()
+        total_delta = second_total - first_total
+        idle_delta = second_idle - first_idle
+        if total_delta <= 0:
+            return 0.0
+        return round(max(0.0, min(100.0, (1 - idle_delta / total_delta) * 100)), 1)
+    except Exception:
+        return None
+
+
+def _read_memory():
+    values = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                key, value = line.split(":", 1)
+                values[key] = int(value.strip().split()[0]) * 1024
+        total = values.get("MemTotal", 0)
+        available = values.get("MemAvailable", values.get("MemFree", 0))
+        used = max(0, total - available)
+        return {
+            "total_bytes": total,
+            "used_bytes": used,
+            "free_bytes": max(0, available),
+            "percent": round((used / total) * 100, 1) if total else 0.0,
+        }
+    except Exception:
+        return {"total_bytes": 0, "used_bytes": 0, "free_bytes": 0, "percent": 0.0}
+
+
+def _read_network_counters():
+    """Read aggregate RX/TX bytes from Linux network interfaces."""
+    rx_total = tx_total = 0
+    with open("/proc/net/dev", "r", encoding="utf-8") as f:
+        for line in f.readlines()[2:]:
+            if ":" not in line:
+                continue
+            interface, data = line.split(":", 1)
+            if interface.strip() == "lo":
+                continue
+            fields = data.split()
+            if len(fields) >= 9:
+                rx_total += int(fields[0])
+                tx_total += int(fields[8])
+    return rx_total, tx_total
+
+
+def _format_bytes(value):
+    value = max(0, float(value or 0))
+    units = ("B", "KB", "MB", "GB", "TB")
+    for unit in units:
+        if value < 1024 or unit == units[-1]:
+            return f"{value:.2f} {unit}"
+        value /= 1024
+    return f"{value:.2f} TB"
+
+
+def _cycle_bounds(now=None):
+    """Calendar cycle from the 27th of one month to the 27th of next month."""
+    now = now or datetime.now(timezone.utc)
+    start = now.replace(day=27, hour=0, minute=0, second=0, microsecond=0)
+    if now.day < 27:
+        if now.month == 1:
+            start = start.replace(year=now.year - 1, month=12)
+        else:
+            start = start.replace(month=now.month - 1)
+    if start.month == 12:
+        end = start.replace(year=start.year + 1, month=1)
+    else:
+        end = start.replace(month=start.month + 1)
+    return start, end
+
+
+async def _collect_server_sample():
+    cpu = await _cpu_percent()
+    memory = _read_memory()
+    rx_now, tx_now = _read_network_counters()
+    disk = shutil.disk_usage("/")
+    now = datetime.now(timezone.utc)
+    start, end = _cycle_bounds(now)
+    cycle_id = start.strftime("%Y-%m-%d")
+
+    state = await server_usage_col.find_one({"_id": "main"}) or {}
+    previous = state.get("last_counters") or {}
+    previous_time = state.get("last_sample_at")
+    rx_previous = int(previous.get("rx", rx_now))
+    tx_previous = int(previous.get("tx", tx_now))
+    elapsed = max(1.0, (now - previous_time).total_seconds()) if previous_time else 0.0
+
+    # If OS counters reset during reboot, count the new counter value instead
+    # of producing a negative delta. Persisted cumulative totals survive redeploy.
+    rx_delta = max(0, rx_now - rx_previous) if rx_now >= rx_previous else max(0, rx_now)
+    tx_delta = max(0, tx_now - tx_previous) if tx_now >= tx_previous else max(0, tx_now)
+    rx_speed = (rx_delta / elapsed) if elapsed else 0.0
+    tx_speed = (tx_delta / elapsed) if elapsed else 0.0
+
+    same_cycle = state.get("cycle_id") == cycle_id
+    download_total = int(state.get("download_bytes", 0)) if same_cycle else 0
+    upload_total = int(state.get("upload_bytes", 0)) if same_cycle else 0
+    download_total += rx_delta
+    upload_total += tx_delta
+
+    sample = {
+        "timestamp": now,
+        "cycle_id": cycle_id,
+        "cpu_percent": cpu,
+        "ram_used_bytes": memory["used_bytes"],
+        "ram_total_bytes": memory["total_bytes"],
+        "ram_percent": memory["percent"],
+        "disk_used_bytes": disk.used,
+        "disk_total_bytes": disk.total,
+        "rx_speed_bps": rx_speed,
+        "tx_speed_bps": tx_speed,
+        "download_bytes": download_total,
+        "upload_bytes": upload_total,
+    }
+
+    total_cycle_bytes = download_total + upload_total
+    limit_bytes = int(SERVER_BANDWIDTH_LIMIT_GB * 1024 ** 3)
+    usage_percent = (total_cycle_bytes / limit_bytes * 100) if limit_bytes else 0.0
+    alert_levels = list(state.get("alert_levels", [])) if same_cycle else []
+    new_alerts = []
+    for threshold in (80, 90, 100):
+        if usage_percent >= threshold and threshold not in alert_levels:
+            new_alerts.append(threshold)
+            alert_levels.append(threshold)
+
+    await server_usage_col.update_one(
+        {"_id": "main"},
+        {"$set": {
+            "cycle_id": cycle_id,
+            "cycle_start": start,
+            "cycle_end": end,
+            "download_bytes": download_total,
+            "upload_bytes": upload_total,
+            "last_counters": {"rx": rx_now, "tx": tx_now},
+            "last_sample_at": now,
+            "last_sample": sample,
+            "alert_levels": alert_levels,
+            "updated_at": now,
+        }},
+        upsert=True,
+    )
+    for threshold in new_alerts:
+        try:
+            await bot.send_message(
+                PRIMARY_ADMIN_ID,
+                f"⚠️ **Server bandwidth alert**\n\n"
+                f"Usage reached `{threshold}%` of the configured "
+                f"`{SERVER_BANDWIDTH_LIMIT_GB:g} GB` cycle limit.\n"
+                f"Current total traffic: `{_format_bytes(total_cycle_bytes)}`.\n"
+                f"Cycle: `{start:%d %b %Y} – {end:%d %b %Y}`"
+            )
+        except Exception:
+            logger.exception("Could not deliver server bandwidth alert to primary admin")
+    # Keep one sample every five minutes. Records are intentionally not deleted
+    # at month rollover, so historical monthly reports remain available.
+    await server_snapshots_col.insert_one(sample)
+    return sample
+
+
+async def _server_monitor_loop():
+    while True:
+        try:
+            await _collect_server_sample()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Server monitor sample failed")
+        await asyncio.sleep(SERVER_MONITOR_INTERVAL)
+
+
+def _server_monitor_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Live Server Status", callback_data="adm_monitor_live"),
+         InlineKeyboardButton("📡 Bandwidth Usage", callback_data="adm_monitor_bandwidth")],
+        [InlineKeyboardButton("📅 Monthly Usage Report", callback_data="adm_monitor_monthly"),
+         InlineKeyboardButton("📈 Daily Usage History", callback_data="adm_monitor_daily")],
+        [InlineKeyboardButton("⚠️ Usage Alerts", callback_data="adm_monitor_alerts"),
+         InlineKeyboardButton("🗂 Previous Reports", callback_data="adm_monitor_previous")],
+        [InlineKeyboardButton("🔄 Refresh Status", callback_data="adm_monitor_refresh"),
+         InlineKeyboardButton("⚙️ Monitor Settings", callback_data="adm_monitor_settings")],
+        [InlineKeyboardButton("🔙 Back to Admin Panel", callback_data="open_admin_panel")],
+    ])
+
+
+async def _server_monitor_text():
+    state = await server_usage_col.find_one({"_id": "main"}) or {}
+    sample = state.get("last_sample") or {}
+    start, end = _cycle_bounds()
+    used = int(state.get("download_bytes", 0)) + int(state.get("upload_bytes", 0)) if state.get("cycle_id") == start.strftime("%Y-%m-%d") else 0
+    limit_bytes = int(SERVER_BANDWIDTH_LIMIT_GB * 1024 ** 3)
+    percent = min(100.0, used / limit_bytes * 100) if limit_bytes else 0
+    return (
+        "🖥️ **SERVER MONITOR**\n\n"
+        f"🧠 CPU: `{sample.get('cpu_percent', 'Collecting...')}%`\n"
+        f"💾 RAM: `{_format_bytes(sample.get('ram_used_bytes', 0))} / {_format_bytes(sample.get('ram_total_bytes', 0))}` "
+        f"({sample.get('ram_percent', 0)}%)\n"
+        f"💿 Disk: `{_format_bytes(sample.get('disk_used_bytes', 0))} / {_format_bytes(sample.get('disk_total_bytes', 0))}`\n"
+        f"⬇️ Download: `{_format_bytes(state.get('download_bytes', 0))}`\n"
+        f"⬆️ Upload: `{_format_bytes(state.get('upload_bytes', 0))}`\n"
+        f"📡 RX speed: `{_format_bytes(sample.get('rx_speed_bps', 0))}/s`\n"
+        f"📡 TX speed: `{_format_bytes(sample.get('tx_speed_bps', 0))}/s`\n"
+        f"📅 Cycle: `{start.strftime('%d %b %Y')} – {end.strftime('%d %b %Y')}`\n"
+        f"📦 Monthly bandwidth: `{_format_bytes(used)} / {SERVER_BANDWIDTH_LIMIT_GB:g} GB` ({percent:.1f}%)\n"
+        f"🕒 Last update: `{sample.get('timestamp', 'Waiting for first sample')}`"
+    )
+
+
+async def _server_monthly_report(cycle_id=None):
+    if not cycle_id:
+        start, _ = _cycle_bounds()
+        cycle_id = start.strftime("%Y-%m-%d")
+    cursor = server_snapshots_col.find({"cycle_id": cycle_id}).sort("timestamp", 1)
+    samples = await cursor.to_list(length=10000)
+    if not samples:
+        return f"📅 **Monthly Usage Report**\nCycle `{cycle_id}`\nNo saved samples yet."
+    cpus = [x["cpu_percent"] for x in samples if x.get("cpu_percent") is not None]
+    ram = [x.get("ram_used_bytes", 0) for x in samples]
+    last = samples[-1]
+    total = int(last.get("download_bytes", 0)) + int(last.get("upload_bytes", 0))
+    return (
+        "📅 **MONTHLY USAGE REPORT**\n\n"
+        f"Cycle: `{cycle_id}` to `{last['timestamp'].strftime('%d %b %Y')}`\n"
+        f"Samples saved: `{len(samples)}`\n"
+        f"CPU average / max: `{(sum(cpus)/len(cpus)):.1f}% / {max(cpus):.1f}%`\n" if cpus else
+        "📅 **MONTHLY USAGE REPORT**\nNo CPU samples available."
+    ) + (
+        f"RAM average / max: `{_format_bytes(sum(ram)/len(ram))} / {_format_bytes(max(ram))}`\n"
+        f"Download: `{_format_bytes(last.get('download_bytes', 0))}`\n"
+        f"Upload: `{_format_bytes(last.get('upload_bytes', 0))}`\n"
+        f"Total bandwidth: `{_format_bytes(total)}`"
+    )
+
+
+
 # --- Admin Panel & User Accounts Feature ---
 @bot.on_callback_query(filters.regex("^open_admin_panel$"))
 async def open_admin_panel_cb(client, callback: CallbackQuery):
@@ -1423,6 +1682,7 @@ async def open_admin_panel_cb(client, callback: CallbackQuery):
         [InlineKeyboardButton("👥 User Accounts", callback_data="adm_users_page_0"), InlineKeyboardButton("🚀 Restart & Run Ads All", callback_data="admin_run_ads_all")],
         [InlineKeyboardButton("📢 Broadcast", callback_data="adm_bc"), InlineKeyboardButton("📊 Statistics", callback_data="adm_stats")],
         [InlineKeyboardButton("📝 Set Global Text", callback_data="adm_global_text")],
+        [InlineKeyboardButton("🖥️ Server Monitor", callback_data="adm_server_monitor")],
         [InlineKeyboardButton("📱 Select Accounts by Phone", callback_data="adm_select_accounts_0")],
         [InlineKeyboardButton("🔙 Back to Dashboard", callback_data="back_home")]
     ])
@@ -1436,6 +1696,99 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         
     data = callback.data
     user_id = callback.from_user.id
+
+    if data == "adm_server_monitor":
+        await _collect_server_sample()
+        await callback.message.edit_caption(caption=await _server_monitor_text(), reply_markup=_server_monitor_keyboard())
+        return
+    elif data in ("adm_monitor_live", "adm_monitor_refresh"):
+        await _collect_server_sample()
+        await callback.message.edit_caption(caption=await _server_monitor_text(), reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_bandwidth":
+        state = await server_usage_col.find_one({"_id": "main"}) or {}
+        start, end = _cycle_bounds()
+        down = int(state.get("download_bytes", 0)) if state.get("cycle_id") == start.strftime("%Y-%m-%d") else 0
+        up = int(state.get("upload_bytes", 0)) if state.get("cycle_id") == start.strftime("%Y-%m-%d") else 0
+        total = down + up
+        pct = min(100, total / (SERVER_BANDWIDTH_LIMIT_GB * 1024 ** 3) * 100) if SERVER_BANDWIDTH_LIMIT_GB else 0
+        text = (
+            "📡 **BANDWIDTH USAGE**\n\n"
+            f"⬇️ Download: `{_format_bytes(down)}`\n"
+            f"⬆️ Upload: `{_format_bytes(up)}`\n"
+            f"📦 Total: `{_format_bytes(total)}`\n"
+            f"🎯 Configured limit: `{SERVER_BANDWIDTH_LIMIT_GB:g} GB`\n"
+            f"📊 Used: `{pct:.1f}%`\n"
+            f"📅 Cycle: `{start:%d %b %Y} – {end:%d %b %Y}`"
+        )
+        await callback.message.edit_caption(caption=text, reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_monthly":
+        start, _ = _cycle_bounds()
+        text = await _server_monthly_report(start.strftime("%Y-%m-%d"))
+        await callback.message.edit_caption(caption=text, reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_daily":
+        start, _ = _cycle_bounds()
+        pipeline = [
+            {"$match": {"cycle_id": start.strftime("%Y-%m-%d")}},
+            {"$sort": {"timestamp": 1}},
+            {"$group": {
+                "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}},
+                "last": {"$last": "$$ROOT"},
+                "samples": {"$sum": 1},
+            }},
+            {"$sort": {"_id": 1}},
+        ]
+        rows = await server_snapshots_col.aggregate(pipeline).to_list(length=40)
+        lines = ["📈 **DAILY USAGE HISTORY**", f"Cycle: `{start:%d %b %Y}`", ""]
+        for row in rows:
+            item = row["last"]
+            total = int(item.get("download_bytes", 0)) + int(item.get("upload_bytes", 0))
+            lines.append(f"• `{row['_id']}` — `{_format_bytes(total)}` total, CPU `{item.get('cpu_percent', 0)}%`, RAM `{_format_bytes(item.get('ram_used_bytes', 0))}`")
+        if not rows:
+            lines.append("No daily records yet.")
+        await callback.message.edit_caption(caption="\n".join(lines), reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_alerts":
+        state = await server_usage_col.find_one({"_id": "main"}) or {}
+        start, _ = _cycle_bounds()
+        used = (int(state.get("download_bytes", 0)) + int(state.get("upload_bytes", 0))) if state.get("cycle_id") == start.strftime("%Y-%m-%d") else 0
+        pct = (used / (SERVER_BANDWIDTH_LIMIT_GB * 1024 ** 3) * 100) if SERVER_BANDWIDTH_LIMIT_GB else 0
+        level = "🔴 100% limit reached" if pct >= 100 else "🟠 90% critical" if pct >= 90 else "🟡 80% warning" if pct >= 80 else "🟢 Normal"
+        text = (
+            "⚠️ **USAGE ALERT STATUS**\n\n"
+            f"Current bandwidth: `{pct:.1f}%`\n"
+            f"Status: {level}\n\n"
+            "Alerts are shown in this panel when you open it. Configure SERVER_BANDWIDTH_LIMIT_GB in Render environment variables."
+        )
+        await callback.message.edit_caption(caption=text, reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_settings":
+        text = (
+            "⚙️ **MONITOR SETTINGS**\n\n"
+            f"Bandwidth limit: `{SERVER_BANDWIDTH_LIMIT_GB:g} GB`\n"
+            f"Sampling interval: `{SERVER_MONITOR_INTERVAL // 60} minutes`\n"
+            "Cycle: every month on the 27th\n"
+            "Storage: MongoDB (survives redeploy/restart)\n\n"
+            "Change bandwidth limit using Render environment variable "
+            "`SERVER_BANDWIDTH_LIMIT_GB`."
+        )
+        await callback.message.edit_caption(caption=text, reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_previous":
+        pipeline = [
+            {"$group": {"_id": "$cycle_id", "last": {"$last": "$$ROOT"}, "samples": {"$sum": 1}}},
+            {"$sort": {"_id": -1}},
+        ]
+        reports = await server_snapshots_col.aggregate(pipeline).to_list(length=12)
+        lines = ["🗂 **PREVIOUS REPORTS**", ""]
+        for report in reports:
+            lines.append(f"• `{report['_id']}` — `{report['samples']}` samples")
+        if not reports:
+            lines.append("No archived reports yet.")
+        await callback.message.edit_caption(caption="\n".join(lines), reply_markup=_server_monitor_keyboard())
+        return
     
     if data.startswith("adm_select_accounts_"):
         try:
@@ -1647,10 +2000,16 @@ async def main():
 
     print("Bot is starting...")
     await bot.start()
+    global server_monitor_task
     try:
+        await _collect_server_sample()
+        server_monitor_task = asyncio.create_task(_server_monitor_loop())
         await restore_active_workers()
         await idle()
     finally:
+        if server_monitor_task:
+            server_monitor_task.cancel()
+            await asyncio.gather(server_monitor_task, return_exceptions=True)
         for task in active_workers.values():
             task.cancel()
         if active_workers:
