@@ -2905,7 +2905,19 @@ async def main():
     flask_thread.start()
 
     print("Bot is starting...")
-    await bot.start()
+    # Telegram may temporarily rate-limit bot authorization after repeated starts.
+    # Keep this process alive and retry only after Telegram's requested wait.
+    while True:
+        try:
+            await bot.start()
+            break
+        except FloodWait as exc:
+            wait_seconds = max(1, int(getattr(exc, "value", 495))) + 5
+            logger.warning(
+                "Telegram authorization FloodWait: waiting %s seconds before retrying bot.start()",
+                wait_seconds,
+            )
+            await asyncio.sleep(wait_seconds)
     maintenance_task = None
     global server_monitor_task
     try:
