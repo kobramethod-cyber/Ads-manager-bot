@@ -530,6 +530,37 @@ async def unified_text_handler(client, message: Message):
                 pass
         return
     
+    # Manual UPI proof submission for orders created with a non-FamPay UPI ID.
+    if message.photo or (message.text and re.fullmatch(r"[A-Za-z0-9-]{8,40}", message.text.strip())):
+        manual_order = await payments_col.find_one({
+            "user_id": user_id, "status": "pending", "verification_mode": "manual",
+            "expires_at": {"$gt": _utcnow()},
+        }, sort=[("created_at", -1)])
+        if manual_order:
+            proof = {"proof_submitted_at": _utcnow()}
+            if message.photo:
+                proof["proof_photo_file_id"] = message.photo.file_id
+                proof["proof_type"] = "screenshot"
+            else:
+                proof["utr"] = message.text.strip()
+                proof["proof_type"] = "utr"
+            await payments_col.update_one({"_id": manual_order["_id"], "status": "pending"}, {"$set": proof})
+            user_label = f"User ID: `{user_id}`\nOrder: `{manual_order['order_id']}`\nAmount: `₹{manual_order.get('amount_text')}`"
+            buttons = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Accept Payment", callback_data=f"adm_pay_accept_{manual_order['order_id']}"),
+                InlineKeyboardButton("❌ Reject Payment", callback_data=f"adm_pay_reject_{manual_order['order_id']}")
+            ]])
+            try:
+                if message.photo:
+                    await bot.send_photo(PRIMARY_ADMIN_ID, message.photo.file_id, caption="🧾 **MANUAL PAYMENT REVIEW**\n\n" + user_label, reply_markup=buttons)
+                else:
+                    await bot.send_message(PRIMARY_ADMIN_ID, "🧾 **MANUAL PAYMENT REVIEW**\n\n" + user_label + f"\nUTR: `{message.text.strip()}`", reply_markup=buttons)
+                await message.reply("✅ Payment proof received. Admin will review it and update your Premium status.")
+            except Exception:
+                logger.exception("Could not forward manual payment proof for %s", manual_order.get("order_id"))
+                await message.reply("⚠️ Proof received, but admin notification failed. Please contact support.")
+            return
+
     if user_id in admin_states:
         state = admin_states[user_id]
         del admin_states[user_id]
@@ -614,15 +645,18 @@ async def unified_text_handler(client, message: Message):
                 admin_states[user_id] = "wait_premium_upi"
                 await message.reply("❌ Invalid UPI ID. Send a valid UPI ID, for example `name@bank`.")
                 return
+            mode = _premium_verification_mode(upi_id)
             await settings_col.update_one(
                 {"type": "billing_config"},
-                {"$set": {"type": "billing_config", "upi_id": upi_id, "upi_updated_at": _utcnow(), "upi_updated_by": user_id}},
+                {"$set": {"type": "billing_config", "upi_id": upi_id, "verification_mode": mode, "upi_updated_at": _utcnow(), "upi_updated_by": user_id}},
                 upsert=True,
             )
+            mode_label = "Automatic FamPay Gmail verification" if mode == "auto" else "Manual admin verification"
             await message.reply(
-                "✅ **FamPay UPI ID saved successfully!**\n\n"
-                f"UPI ID: `{upi_id}`\n\n"
-                "New Premium QR payments will use this UPI ID."
+                "✅ **Premium UPI ID updated successfully!**\n\n"
+                f"UPI ID: `{upi_id}`\n"
+                f"Verification: **{mode_label}**\n\n"
+                "New Premium QR payments will use this UPI ID and verification mode."
             )
             return
 
@@ -2215,7 +2249,7 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         await callback.message.reply("Send the coupon code to delete permanently:")
     elif data == "adm_set_upi":
         admin_states[user_id] = "wait_premium_upi"
-        await callback.message.reply("Send the FamPay UPI ID to use for Premium QR payments:")
+        await callback.message.reply("Send the UPI ID for Premium QR payments. Recognized FamPay IDs use automatic Gmail verification; other UPI IDs use manual admin approval.")
     elif data == "adm_owner_scan":
         await callback.answer("Owner bio scan started", show_alert=True)
         async def _run_owner_scan_and_report():
@@ -2528,7 +2562,7 @@ async def activate_premium(user_id, days, source, payment_id=None, coupon_code=N
     except Exception as exc:
         logger.info("Premium activation message failed for %s: %s", user_id, exc)
 
-    if source == "fampay_gmail":
+    if source in {"fampay_gmail", "manual_admin"}:
         try:
             payment = await payments_col.find_one({"order_id": payment_id}) or {}
             user_info = await users_col.find_one({"user_id": user_id}) or {}
@@ -2556,7 +2590,7 @@ async def activate_premium(user_id, days, source, payment_id=None, coupon_code=N
                 "💳 **PAYMENT DETAILS**\n"
                 f"• Amount Paid: ₹{paid_amount}\n"
                 "• Payment Status: ✅ Verified\n"
-                "• Payment Method: UPI / FamPay\n"
+                f"• Payment Method: {'UPI / FamPay' if source == 'fampay_gmail' else 'UPI / Manual Admin Review'}\n"
                 f"• Payment Reference: `{payment_id}`\n"
                 f"• Verified On: `{verified_at.strftime('%d %b %Y, %I:%M %p UTC')}`\n\n"
                 "💎 **SUBSCRIPTION DETAILS**\n"
@@ -2592,6 +2626,16 @@ async def _allocate_unique_amount():
     raise RuntimeError("Could not reserve a unique payment amount. Try again shortly.")
 
 
+def _premium_verification_mode(upi_id, billing=None):
+    """Use automatic Gmail verification only for the exact configured FamPay VPA.
+
+    Every other UPI ID always uses manual admin approval. Do not allow a saved
+    mode or environment override to accidentally enable auto-verification for
+    a different payment provider.
+    """
+    normalized_upi = (upi_id or "").strip().lower()
+    return "auto" if normalized_upi == "soniyanancy@fam" else "manual"
+
 def _make_upi_qr_bytes(upi_id, amount, order_id):
     try:
         import qrcode
@@ -2622,12 +2666,15 @@ async def create_premium_payment(callback_or_message):
     if not upi_id:
         await target_message.reply("⚠️ Payment is not configured yet. Please contact the bot admin.")
         return
-    if not os.getenv("GMAIL_EMAIL") or not os.getenv("GMAIL_APP_PASSWORD"):
-        await target_message.reply("⚠️ Automatic verification is not configured. Please contact the bot admin.")
-        logger.error("Missing GMAIL_EMAIL/GMAIL_APP_PASSWORD environment variables")
-        return
+    verification_mode = _premium_verification_mode(upi_id, billing)
+    baseline = 0
     try:
-        baseline = await asyncio.to_thread(_latest_gmail_uid_sync)
+        if verification_mode == "auto":
+            if not os.getenv("GMAIL_EMAIL") or not os.getenv("GMAIL_APP_PASSWORD"):
+                await target_message.reply("⚠️ Automatic FamPay verification is not configured. Please contact the bot admin.")
+                logger.error("Missing GMAIL_EMAIL/GMAIL_APP_PASSWORD environment variables")
+                return
+            baseline = await asyncio.to_thread(_latest_gmail_uid_sync)
         amount, amount_text = await _allocate_unique_amount()
     except Exception as exc:
         logger.exception("Could not prepare Premium payment")
@@ -2638,7 +2685,7 @@ async def create_premium_payment(callback_or_message):
     order = {
         "order_id": order_id, "user_id": user_id, "base_price": float(PREMIUM_PRICE),
         "amount": float(amount), "amount_text": amount_text, "upi_id": upi_id,
-        "gmail_uid_baseline": int(baseline), "status": "pending",
+        "gmail_uid_baseline": int(baseline), "verification_mode": verification_mode, "status": "pending",
         "created_at": created, "expires_at": created + timedelta(hours=1),
         "subscription_days": PREMIUM_DAYS,
     }
@@ -2654,9 +2701,9 @@ async def create_premium_payment(callback_or_message):
         "✅ Automatic Group & Chat Detection\n"
         "✅ Automatic Ads Resume\n"
         "✅ Fast & Smooth Performance\n"
-        "✅ Automatic Payment Verification\n\n"
-        "💰 **Subscription: ₹15 / 30 Days**\n\n"
-        "👇 Your payment QR and UPI details are below. Pay the exact amount shown to activate Premium."
+        + ("✅ Automatic Payment Verification\n\n" if verification_mode == "auto" else "✅ Manual Admin Payment Verification\n\n")
+        + "💰 **Subscription: ₹15 / 30 Days**\n\n"
+        + "👇 Your payment QR and UPI details are below. Pay the exact amount shown to activate Premium."
     )
     await target_message.reply(premium_intro)
     qr_buffer = _make_upi_qr_bytes(upi_id, amount_text, order_id)
@@ -2672,13 +2719,16 @@ async def create_premium_payment(callback_or_message):
             "📅 **Validity:** `30 Days`\n"
             f"🆔 **Order ID:** `{order_id}`\n\n"
             f"UPI ID: `{upi_id}`\n\n"
-            "The QR includes a small unique paise amount for automatic matching. "
-            "Pay the exact amount shown. Gmail notification verification runs automatically. "
-            "QR expires after 1 hour."
+            + ("Pay the exact amount shown. FamPay Gmail notification verification runs automatically. "
+               "QR expires after 1 hour." if verification_mode == "auto" else
+               "Pay the exact amount shown, then send your payment screenshot or UTR here. Admin will verify it manually. QR expires after 1 hour.")
         ),
         reply_markup=keyboard,
     )
-    payment_watchers[order_id] = asyncio.create_task(watch_premium_payment(order_id))
+    if verification_mode == "auto":
+        payment_watchers[order_id] = asyncio.create_task(watch_premium_payment(order_id))
+    else:
+        await target_message.reply("📩 **Next step:** Payment karne ke baad isi chat mein payment screenshot ya UTR/reference number bhejein. Admin verification ke baad Premium activate hoga.")
 
 
 async def watch_premium_payment(order_id):
@@ -2743,6 +2793,9 @@ async def premium_check_cb(client, callback):
     if order.get("status") == "paid":
         await callback.answer("Payment already verified")
         return
+    if order.get("verification_mode") == "manual":
+        await callback.answer("Manual verification: send payment screenshot or UTR to the bot.", show_alert=True)
+        return
     if order.get("status") == "expired" or order.get("expires_at", _utcnow()) <= _utcnow():
         await payments_col.update_one({"order_id": order_id, "status": "pending"}, {"$set": {"status": "expired"}})
         await callback.answer("QR expired. Generate a new QR.", show_alert=True)
@@ -2752,6 +2805,43 @@ async def premium_check_cb(client, callback):
         payment_watchers[order_id] = asyncio.create_task(watch_premium_payment(order_id))
     await callback.answer("Checking latest FamPay email…")
 
+
+@bot.on_callback_query(filters.regex(r"^adm_pay_(accept|reject)_"))
+async def manual_payment_decision_cb(client, callback):
+    if not await is_admin(callback.from_user.id):
+        await callback.answer("Admins only", show_alert=True)
+        return
+    match = re.match(r"^adm_pay_(accept|reject)_(.+)$", callback.data)
+    if not match:
+        await callback.answer("Invalid request", show_alert=True)
+        return
+    decision, order_id = match.groups()
+    order = await payments_col.find_one({"order_id": order_id, "verification_mode": "manual"})
+    if not order or order.get("status") != "pending":
+        await callback.answer("Order is no longer pending", show_alert=True)
+        return
+    if decision == "accept":
+        result = await payments_col.update_one(
+            {"_id": order["_id"], "status": "pending"},
+            {"$set": {"status": "paid", "verified_at": _utcnow(), "verified_by": callback.from_user.id, "verification_source": "manual_admin"}},
+        )
+        if result.modified_count:
+            await activate_premium(order["user_id"], int(order.get("subscription_days", PREMIUM_DAYS)), source="manual_admin", payment_id=order_id)
+            await callback.message.edit_caption((callback.message.caption or "") + "\n\n✅ **ACCEPTED**") if callback.message.photo else await callback.message.edit_text((callback.message.text or "") + "\n\n✅ **ACCEPTED**")
+            await callback.answer("Payment accepted")
+        else:
+            await callback.answer("Already processed", show_alert=True)
+    else:
+        result = await payments_col.update_one(
+            {"_id": order["_id"], "status": "pending"},
+            {"$set": {"status": "rejected", "rejected_at": _utcnow(), "rejected_by": callback.from_user.id}},
+        )
+        if result.modified_count:
+            await bot.send_message(order["user_id"], "❌ **Payment Verification Failed**\n\nYour payment proof was not approved. Please check the payment details and contact support if you believe this is a mistake.")
+            await callback.message.edit_caption((callback.message.caption or "") + "\n\n❌ **REJECTED**") if callback.message.photo else await callback.message.edit_text((callback.message.text or "") + "\n\n❌ **REJECTED**")
+            await callback.answer("Payment rejected")
+        else:
+            await callback.answer("Already processed", show_alert=True)
 
 @bot.on_callback_query(filters.regex(r"^premium_coupon$"))
 async def premium_coupon_cb(client, callback):
