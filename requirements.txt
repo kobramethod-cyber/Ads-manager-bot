@@ -1,4 +1,6 @@
-pyrogram
-tgcrypto
-motor
-flask
+Pyrogram==2.0.106
+TgCrypto>=1.2.5
+motor>=3.7,<4
+pymongo>=4.9,<5
+Flask>=3.0,<4
+qrcode[pil]>=7.4
