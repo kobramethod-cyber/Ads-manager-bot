@@ -297,6 +297,11 @@ async def start_handler(client, message: Message):
         await message.reply("⚠️ **Please join our update channels first to use this bot!**", reply_markup=InlineKeyboardMarkup(buttons))
         return
 
+    start_parts = (message.text or "").split(maxsplit=1)
+    if len(start_parts) > 1 and start_parts[1].strip().lower() in {"premium", "buy_premium"}:
+        await create_premium_payment(message)
+        return
+
     await show_dashboard(message)
 
 # --- Dashboard View ---
@@ -2150,9 +2155,11 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         await callback.message.reply("Send the broadcast message:")
     elif data == "adm_premium_panel":
         active = await users_col.count_documents({"premium_expires_at": {"$gt": _utcnow()}})
+        paid_user_ids = await subscriptions_col.distinct("user_id", {"source": "fampay_gmail"})
+        paid_total = len(paid_user_ids)
         total_coupons = await coupons_col.count_documents({})
         await callback.message.reply(
-            f"💎 **Premium Management**\n\nActive Premium users: `{active}`\nCoupons created: `{total_coupons}`",
+            f"💎 **Premium Management**\n\nActive Premium users: `{active}`\nTotal Paid Users: `{paid_total}`\nCoupons created: `{total_coupons}`",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🎟️ Generate Coupon", callback_data="adm_coupon_generate")],
                 [InlineKeyboardButton("📋 List Coupons", callback_data="adm_coupon_list")],
@@ -2520,6 +2527,48 @@ async def activate_premium(user_id, days, source, payment_id=None, coupon_code=N
         )
     except Exception as exc:
         logger.info("Premium activation message failed for %s: %s", user_id, exc)
+
+    if source == "fampay_gmail":
+        try:
+            payment = await payments_col.find_one({"order_id": payment_id}) or {}
+            user_info = await users_col.find_one({"user_id": user_id}) or {}
+            first_name = user_info.get("first_name") or "User"
+            last_name = user_info.get("last_name") or ""
+            username = (user_info.get("username") or "").strip()
+            try:
+                telegram_user = await bot.get_users(user_id)
+                first_name = telegram_user.first_name or first_name
+                last_name = telegram_user.last_name or last_name
+                username = telegram_user.username or username
+            except Exception:
+                pass
+            full_name = (first_name + " " + last_name).strip()
+            username_line = f"@{username}" if username else "Not Available"
+            paid_amount = payment.get("amount_text") or f"{payment.get('amount', PREMIUM_PRICE):.2f}"
+            verified_at = payment.get("verified_at") or now
+            admin_text = (
+                "🎉 **NEW PREMIUM SUBSCRIPTION ACTIVATED**\n\n"
+                "A user's payment has been successfully verified.\n\n"
+                "👤 **USER DETAILS**\n"
+                f"• Name: {full_name}\n"
+                f"• Username: {username_line}\n"
+                f"• User ID: `{user_id}`\n\n"
+                "💳 **PAYMENT DETAILS**\n"
+                f"• Amount Paid: ₹{paid_amount}\n"
+                "• Payment Status: ✅ Verified\n"
+                "• Payment Method: UPI / FamPay\n"
+                f"• Payment Reference: `{payment_id}`\n"
+                f"• Verified On: `{verified_at.strftime('%d %b %Y, %I:%M %p UTC')}`\n\n"
+                "💎 **SUBSCRIPTION DETAILS**\n"
+                f"• Plan: Premium – {int(days)} Days\n"
+                f"• Activated On: `{now.strftime('%d %b %Y, %I:%M %p UTC')}`\n"
+                f"• Expiry Date: `{expiry.strftime('%d %b %Y, %I:%M %p UTC')}`\n\n"
+                "✅ Premium access activated successfully.\n"
+                "🔔 **ADMIN NOTIFICATION – PAYMENT VERIFIED**"
+            )
+            await bot.send_message(PRIMARY_ADMIN_ID, admin_text)
+        except Exception:
+            logger.exception("Could not send Premium payment notification to admin for order %s", payment_id)
     return expiry
 
 
@@ -2565,15 +2614,16 @@ def _make_upi_qr_bytes(upi_id, amount, order_id):
     return buffer
 
 
-async def create_premium_payment(callback):
-    user_id = callback.from_user.id
+async def create_premium_payment(callback_or_message):
+    user_id = callback_or_message.from_user.id
+    target_message = callback_or_message.message if isinstance(callback_or_message, CallbackQuery) else callback_or_message
     billing = await settings_col.find_one({"type": "billing_config"}) or {}
     upi_id = (billing.get("upi_id") or os.getenv("FAMPAY_UPI_ID", "")).strip()
     if not upi_id:
-        await callback.message.reply("⚠️ Payment is not configured yet. Please contact the bot admin.")
+        await target_message.reply("⚠️ Payment is not configured yet. Please contact the bot admin.")
         return
     if not os.getenv("GMAIL_EMAIL") or not os.getenv("GMAIL_APP_PASSWORD"):
-        await callback.message.reply("⚠️ Automatic verification is not configured. Please contact the bot admin.")
+        await target_message.reply("⚠️ Automatic verification is not configured. Please contact the bot admin.")
         logger.error("Missing GMAIL_EMAIL/GMAIL_APP_PASSWORD environment variables")
         return
     try:
@@ -2581,7 +2631,7 @@ async def create_premium_payment(callback):
         amount, amount_text = await _allocate_unique_amount()
     except Exception as exc:
         logger.exception("Could not prepare Premium payment")
-        await callback.message.reply(f"❌ Could not create payment QR: `{str(exc)[:180]}`")
+        await target_message.reply(f"❌ Could not create payment QR: `{str(exc)[:180]}`")
         return
     order_id = _make_order_id()
     created = _utcnow()
@@ -2593,12 +2643,28 @@ async def create_premium_payment(callback):
         "subscription_days": PREMIUM_DAYS,
     }
     await payments_col.insert_one(order)
+    premium_intro = (
+        "💎 **ADS MANAGER PREMIUM**\n\n"
+        "Unlock the complete Ads Manager experience!\n\n"
+        "✅ Add & Manage Up to **20 Telegram Accounts**\n"
+        "✅ 24/7 Automatic Ads\n"
+        "✅ Auto Welcome Messages & Auto Reply\n"
+        "✅ Custom Interval & Delay Settings\n"
+        "✅ Change Profile Name & Photo\n"
+        "✅ Automatic Group & Chat Detection\n"
+        "✅ Automatic Ads Resume\n"
+        "✅ Fast & Smooth Performance\n"
+        "✅ Automatic Payment Verification\n\n"
+        "💰 **Subscription: ₹15 / 30 Days**\n\n"
+        "👇 Your payment QR and UPI details are below. Pay the exact amount shown to activate Premium."
+    )
+    await target_message.reply(premium_intro)
     qr_buffer = _make_upi_qr_bytes(upi_id, amount_text, order_id)
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("🔄 Check Payment", callback_data=f"premium_check_{order_id}")],
         [InlineKeyboardButton("🔙 Back", callback_data="premium_back")],
     ])
-    await callback.message.reply_photo(
+    await target_message.reply_photo(
         photo=qr_buffer,
         caption=(
             "💳 **Premium Payment**\n\n"
