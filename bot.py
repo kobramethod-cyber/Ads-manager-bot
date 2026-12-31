@@ -156,6 +156,7 @@ SERVER_BANDWIDTH_LIMIT_GB = float(os.environ.get("SERVER_BANDWIDTH_LIMIT_GB", "6
 active_workers = {}
 temp_sessions = {}
 admin_states = {}
+coupon_wizard_data = {}
 payment_watchers = {}
 gmail_check_semaphore = asyncio.Semaphore(3)
 
@@ -238,6 +239,20 @@ async def is_admin(user_id: int):
         return True
     admin = await admins_col.find_one({"user_id": user_id})
     return bool(admin)
+
+
+async def get_all_admin_ids():
+    """Return the primary admin plus every configured admin, without duplicates."""
+    ids = {int(PRIMARY_ADMIN_ID)}
+    try:
+        async for admin in admins_col.find({}, {"user_id": 1}):
+            try:
+                ids.add(int(admin.get("user_id")))
+            except (TypeError, ValueError):
+                continue
+    except Exception:
+        logger.exception("Could not load configured admin IDs")
+    return sorted(ids)
 
 async def check_forcesub(client, user_id):
     try:
@@ -385,7 +400,7 @@ async def manage_accounts_cb(client, callback: CallbackQuery):
     if await ensure_premium_or_prompt(callback):
         return
     await callback.answer()
-    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=20)
+    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=30)
     
     if not accounts:
         keyboard = InlineKeyboardMarkup([
@@ -426,8 +441,10 @@ async def add_account_cb(client, callback: CallbackQuery):
     if await ensure_premium_or_prompt(callback):
         return
     acc_count = await accounts_col.count_documents({"user_id": user_id})
-    if acc_count >= 20:
-        await callback.answer("⚠️ Maximum account limit (20) reached!", show_alert=True)
+    user_doc = await users_col.find_one({"user_id": user_id}) or {}
+    account_limit = max(1, min(30, int(user_doc.get("premium_max_devices", 20) or 20)))
+    if acc_count >= account_limit:
+        await callback.answer(f"⚠️ Your plan allows a maximum of {account_limit} hosted account(s).", show_alert=True)
         return
     await callback.answer()
     temp_sessions[user_id] = {"step": "waiting_phone"}
@@ -551,11 +568,21 @@ async def unified_text_handler(client, message: Message):
                 InlineKeyboardButton("❌ Reject Payment", callback_data=f"adm_pay_reject_{manual_order['order_id']}")
             ]])
             try:
-                if message.photo:
-                    await bot.send_photo(PRIMARY_ADMIN_ID, message.photo.file_id, caption="🧾 **MANUAL PAYMENT REVIEW**\n\n" + user_label, reply_markup=buttons)
+                admin_ids = await get_all_admin_ids()
+                delivered = 0
+                for admin_id in admin_ids:
+                    try:
+                        if message.photo:
+                            await bot.send_photo(admin_id, message.photo.file_id, caption="🧾 **MANUAL PAYMENT REVIEW**\n\n" + user_label, reply_markup=buttons)
+                        else:
+                            await bot.send_message(admin_id, "🧾 **MANUAL PAYMENT REVIEW**\n\n" + user_label + f"\nUTR: `{message.text.strip()}`", reply_markup=buttons)
+                        delivered += 1
+                    except Exception:
+                        logger.exception("Could not send manual payment review to admin %s", admin_id)
+                if delivered:
+                    await message.reply(f"✅ Payment proof received. Admin notification sent to {delivered} admin(s).")
                 else:
-                    await bot.send_message(PRIMARY_ADMIN_ID, "🧾 **MANUAL PAYMENT REVIEW**\n\n" + user_label + f"\nUTR: `{message.text.strip()}`", reply_markup=buttons)
-                await message.reply("✅ Payment proof received. Admin will review it and update your Premium status.")
+                    await message.reply("⚠️ Proof received, but admin notification failed. Please contact support.")
             except Exception:
                 logger.exception("Could not forward manual payment proof for %s", manual_order.get("order_id"))
                 await message.reply("⚠️ Proof received, but admin notification failed. Please contact support.")
@@ -564,7 +591,38 @@ async def unified_text_handler(client, message: Message):
     if user_id in admin_states:
         state = admin_states[user_id]
         del admin_states[user_id]
-        
+
+        if state == "wait_coupon_custom_days":
+            try:
+                days = int((message.text or "").strip())
+                if not 1 <= days <= 3650:
+                    raise ValueError
+                coupon_wizard_data.setdefault(user_id, {})["days"] = days
+                admin_states[user_id] = "wait_coupon_device_choice"
+                await message.reply(
+                    f"✅ Validity selected: {days} day(s).\n\nSelect maximum hosted accounts per user:",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("1 Device", callback_data="adm_coupon_devices_1"), InlineKeyboardButton("7 Devices", callback_data="adm_coupon_devices_7")],
+                        [InlineKeyboardButton("15 Devices", callback_data="adm_coupon_devices_15"), InlineKeyboardButton("30 Devices", callback_data="adm_coupon_devices_30")],
+                        [InlineKeyboardButton("✏️ Custom Devices", callback_data="adm_coupon_devices_custom")],
+                    ])
+                )
+            except (TypeError, ValueError):
+                admin_states[user_id] = "wait_coupon_custom_days"
+                await message.reply("❌ Enter a whole number from 1 to 3650 for coupon validity days.")
+            return
+
+        elif state == "wait_coupon_custom_devices":
+            try:
+                devices = int((message.text or "").strip())
+                if not 1 <= devices <= 30:
+                    raise ValueError
+                await _finish_coupon_generation(message, user_id, devices)
+            except (TypeError, ValueError):
+                admin_states[user_id] = "wait_coupon_custom_devices"
+                await message.reply("❌ Enter a whole number from 1 to 20 for maximum devices.")
+            return
+
         if state == "wait_dash_pic":
             pic_media = message.photo.file_id if message.photo else (message.text.strip() if message.text else None)
             if pic_media:
@@ -1921,7 +1979,7 @@ async def open_admin_panel_cb(client, callback: CallbackQuery):
     ])
     await callback.message.edit_caption(caption="👑 **Admin Control Panel**", reply_markup=keyboard)
 
-@bot.on_callback_query(filters.regex(r"^(adm_|fsub_|admin_run_ads_all|back_admin)"))
+@bot.on_callback_query(filters.regex(r"^(adm_(?!pay_)|fsub_|admin_run_ads_all|back_admin)"))
 async def admin_buttons_cb(client, callback: CallbackQuery):
     if not await is_admin(callback.from_user.id):
         await callback.answer("Unauthorized!", show_alert=True)
@@ -2226,13 +2284,51 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
             logger.exception("Could not generate Buy Premium link")
             await callback.message.reply(f"❌ Link generate nahi hua: `{str(exc)[:160]}`")
     elif data == "adm_coupon_generate":
-        admin_states[user_id] = "wait_coupon_generate"
-        await callback.message.reply("Send: `DAYS MAX_USERS [COUPON_EXPIRY_DAYS]`\nExample: `30 50 7`")
+        coupon_wizard_data[user_id] = {}
+        admin_states[user_id] = "wait_coupon_day_choice"
+        await callback.answer()
+        await callback.message.reply(
+            "🎟️ **Generate Premium Coupon**\n\nSelect coupon validity:",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("1 Day", callback_data="adm_coupon_days_1"), InlineKeyboardButton("30 Days", callback_data="adm_coupon_days_30")],
+                [InlineKeyboardButton("60 Days", callback_data="adm_coupon_days_60"), InlineKeyboardButton("90 Days", callback_data="adm_coupon_days_90")],
+                [InlineKeyboardButton("✏️ Custom Days", callback_data="adm_coupon_days_custom")],
+            ])
+        )
+    elif data.startswith("adm_coupon_days_"):
+        value = data.rsplit("_", 1)[-1]
+        if value == "custom":
+            admin_states[user_id] = "wait_coupon_custom_days"
+            await callback.answer()
+            await callback.message.reply("✏️ Send custom coupon validity in days (1–3650):")
+        else:
+            days = int(value)
+            coupon_wizard_data.setdefault(user_id, {})["days"] = days
+            admin_states[user_id] = "wait_coupon_device_choice"
+            await callback.answer(f"{days} days selected")
+            await callback.message.reply(
+                f"✅ Validity selected: {days} day(s).\n\nSelect maximum hosted accounts per user:",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("1 Device", callback_data="adm_coupon_devices_1"), InlineKeyboardButton("7 Devices", callback_data="adm_coupon_devices_7")],
+                    [InlineKeyboardButton("15 Devices", callback_data="adm_coupon_devices_15"), InlineKeyboardButton("30 Devices", callback_data="adm_coupon_devices_30")],
+                    [InlineKeyboardButton("✏️ Custom Devices", callback_data="adm_coupon_devices_custom")],
+                ])
+            )
+    elif data.startswith("adm_coupon_devices_"):
+        value = data.rsplit("_", 1)[-1]
+        if value == "custom":
+            admin_states[user_id] = "wait_coupon_custom_devices"
+            await callback.answer()
+            await callback.message.reply("✏️ Send custom maximum devices (1–30):")
+        else:
+            devices = int(value)
+            await callback.answer(f"{devices} devices selected")
+            await _finish_coupon_generation(callback.message, user_id, devices)
     elif data == "adm_coupon_list":
         docs = await coupons_col.find().sort("created_at", -1).to_list(length=50)
         lines = ["🎟️ **Coupons (latest 50)**"]
         for c in docs:
-            lines.append(f"`{c.get('code')}` — {c.get('days')} days — {c.get('used_count', 0)}/{c.get('max_uses', 0)} — {'Active' if c.get('active') else 'Inactive'}")
+            lines.append(f"`{c.get('code')}` — {c.get('days')} days — Max devices/user: {c.get('max_devices', 'Legacy')} — Redeemed users: {c.get('used_count', 0)} — {'Active' if c.get('active') else 'Inactive'}")
         await callback.message.reply("\n".join(lines), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="adm_premium_panel")]]))
     elif data == "adm_coupon_stats":
         total = await coupons_col.count_documents({})
@@ -2600,9 +2696,13 @@ async def activate_premium(user_id, days, source, payment_id=None, coupon_code=N
                 "✅ Premium access activated successfully.\n"
                 "🔔 **ADMIN NOTIFICATION – PAYMENT VERIFIED**"
             )
-            await bot.send_message(PRIMARY_ADMIN_ID, admin_text)
+            for admin_id in await get_all_admin_ids():
+                try:
+                    await bot.send_message(admin_id, admin_text)
+                except Exception:
+                    logger.exception("Could not send Premium payment notification to admin %s for order %s", admin_id, payment_id)
         except Exception:
-            logger.exception("Could not send Premium payment notification to admin for order %s", payment_id)
+            logger.exception("Could not send Premium payment notification to admins for order %s", payment_id)
     return expiry
 
 
@@ -2862,16 +2962,29 @@ async def redeem_coupon(user_id, code):
     user_hash = hashlib.sha256(f"ads-coupon:{user_id}".encode()).hexdigest()
     if user_id in used_by or user_hash in coupon.get("used_by_hashes", []):
         return False, "You have already used this coupon."
-    limit = int(coupon.get("max_uses", 1))
-    used_count = int(coupon.get("used_count", 0))
-    if used_count >= limit:
-        return False, "Coupon usage limit reached."
-    result = await coupons_col.update_one(
-        {"_id": coupon["_id"], "active": True, "used_count": used_count, "used_by": {"$ne": user_id}},
-        {"$addToSet": {"used_by": user_id}, "$inc": {"used_count": 1}},
-    )
+    # Legacy coupons with max_uses keep their old total-redemption cap.
+    if coupon.get("max_uses") is not None:
+        limit = int(coupon.get("max_uses", 1))
+        used_count = int(coupon.get("used_count", 0))
+        if used_count >= limit:
+            return False, "Coupon usage limit reached."
+        result = await coupons_col.update_one(
+            {"_id": coupon["_id"], "active": True, "used_count": used_count, "used_by": {"$ne": user_id}},
+            {"$addToSet": {"used_by": user_id}, "$inc": {"used_count": 1}},
+        )
+    else:
+        result = await coupons_col.update_one(
+            {"_id": coupon["_id"], "active": True, "used_by": {"$ne": user_id}},
+            {"$addToSet": {"used_by": user_id}, "$inc": {"used_count": 1}},
+        )
     if not result.modified_count:
-        return False, "Coupon was just used up. Try another code."
+        return False, "Coupon was already redeemed by you or is no longer available."
+    device_limit = max(1, min(30, int(coupon.get("max_devices", 20) or 20)))
+    await users_col.update_one(
+        {"user_id": user_id},
+        {"$set": {"premium_max_devices": device_limit}},
+        upsert=True,
+    )
     await activate_premium(user_id, int(coupon["days"]), source="coupon", coupon_code=code)
     return True, f"Coupon applied: {coupon['days']} Premium days added."
 
@@ -3081,32 +3194,50 @@ async def initialize_subscription_system():
     return task
 
 
-async def create_coupon_from_admin(message, input_text):
-    parts = (input_text or "").strip().split()
-    if len(parts) < 2:
-        await message.reply("Format: `DAYS MAX_USERS [COUPON_EXPIRY_DAYS]`\nExample: `30 50 7`")
-        return
-    try:
-        days = int(parts[0])
-        max_uses = int(parts[1])
-        expiry_days = int(parts[2]) if len(parts) >= 3 else None
-        if not 1 <= days <= 3650 or not 1 <= max_uses <= 100000 or (expiry_days is not None and expiry_days < 1):
-            raise ValueError
-    except ValueError:
-        await message.reply("❌ Invalid values. Days: 1–3650, users: 1–100000, expiry days: 1 or more.")
+async def _finish_coupon_generation(message, admin_user_id, max_devices):
+    data = coupon_wizard_data.get(admin_user_id) or {}
+    days = int(data.get("days", 0))
+    if not 1 <= days <= 3650 or not 1 <= int(max_devices) <= 20:
+        await message.reply("❌ Coupon details invalid. Please start Generate Coupon again.")
+        coupon_wizard_data.pop(admin_user_id, None)
+        admin_states.pop(admin_user_id, None)
         return
     code = "ADS" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(8))
-    doc = {
-        "code": code, "days": days, "max_uses": max_uses, "used_count": 0,
-        "used_by": [], "active": True, "created_at": _utcnow(),
-        "expires_at": _utcnow() + timedelta(days=expiry_days) if expiry_days else None,
-    }
-    await coupons_col.insert_one(doc)
+    await coupons_col.insert_one({
+        "code": code,
+        "days": days,
+        "max_devices": int(max_devices),
+        "used_count": 0,
+        "used_by": [],
+        "active": True,
+        "created_at": _utcnow(),
+        "expires_at": None,
+    })
+    coupon_wizard_data.pop(admin_user_id, None)
+    admin_states.pop(admin_user_id, None)
     await message.reply(
-        "🎟️ **Coupon Generated**\n\n"
-        f"Code: `{code}`\nValidity: `{days} days`\nMaximum users: `{max_uses}`\n"
-        f"Coupon expiry: `{expiry_days or 'No expiry'} days`"
+        "🎟️ **Coupon Generated Successfully!**\n\n"
+        f"🔑 Code: `{code}`\n"
+        f"⏳ Premium Validity: `{days} days`\n"
+        f"📱 Maximum Devices per User: `{max_devices}`\n"
+        "👥 Different users can redeem this coupon."
     )
+
+
+async def create_coupon_from_admin(message, input_text):
+    # Backward-compatible helper for legacy callers; the new admin UI uses buttons.
+    parts = (input_text or "").strip().split()
+    if len(parts) < 2:
+        await message.reply("Use the Generate Coupon buttons to select validity and devices.")
+        return
+    try:
+        days, max_devices = int(parts[0]), int(parts[1])
+    except ValueError:
+        await message.reply("❌ Invalid coupon values.")
+        return
+    admin_user_id = message.from_user.id
+    coupon_wizard_data[admin_user_id] = {"days": days}
+    await _finish_coupon_generation(message, admin_user_id, max_devices)
 
 
 # --- Startup Worker Recovery Hook ---
