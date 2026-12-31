@@ -562,7 +562,15 @@ async def unified_text_handler(client, message: Message):
                 proof["utr"] = message.text.strip()
                 proof["proof_type"] = "utr"
             await payments_col.update_one({"_id": manual_order["_id"], "status": "pending"}, {"$set": proof})
-            user_label = f"User ID: `{user_id}`\nOrder: `{manual_order['order_id']}`\nAmount: `₹{manual_order.get('amount_text')}`"
+            sender_name = message.from_user.first_name or "User"
+            sender_uname = f"@{message.from_user.username}" if message.from_user.username else "Not Available"
+            user_label = (
+                f"User: {sender_name}\n"
+                f"Username: {sender_uname}\n"
+                f"User ID: `{user_id}`\n"
+                f"Order: `{manual_order['order_id']}`\n"
+                f"Amount: `₹{manual_order.get('amount_text')}`"
+            )
             buttons = InlineKeyboardMarkup([[
                 InlineKeyboardButton("✅ Accept Payment", callback_data=f"adm_pay_accept_{manual_order['order_id']}"),
                 InlineKeyboardButton("❌ Reject Payment", callback_data=f"adm_pay_reject_{manual_order['order_id']}")
@@ -570,15 +578,23 @@ async def unified_text_handler(client, message: Message):
             try:
                 admin_ids = await get_all_admin_ids()
                 delivered = 0
+                admin_msgs = []
                 for admin_id in admin_ids:
                     try:
                         if message.photo:
-                            await bot.send_photo(admin_id, message.photo.file_id, caption="🧾 **MANUAL PAYMENT REVIEW**\n\n" + user_label, reply_markup=buttons)
+                            sent_m = await bot.send_photo(admin_id, message.photo.file_id, caption="🧾 **MANUAL PAYMENT REVIEW**\n\n" + user_label, reply_markup=buttons)
                         else:
-                            await bot.send_message(admin_id, "🧾 **MANUAL PAYMENT REVIEW**\n\n" + user_label + f"\nUTR: `{message.text.strip()}`", reply_markup=buttons)
+                            sent_m = await bot.send_message(admin_id, "🧾 **MANUAL PAYMENT REVIEW**\n\n" + user_label + f"\nUTR: `{message.text.strip()}`", reply_markup=buttons)
+                        if sent_m:
+                            admin_msgs.append({"chat_id": admin_id, "message_id": sent_m.id, "is_photo": bool(message.photo)})
                         delivered += 1
                     except Exception:
                         logger.exception("Could not send manual payment review to admin %s", admin_id)
+                if admin_msgs:
+                    await payments_col.update_one(
+                        {"_id": manual_order["_id"]},
+                        {"$set": {"admin_notifications": admin_msgs}}
+                    )
                 if delivered:
                     await message.reply(f"✅ Payment proof received. Admin notification sent to {delivered} admin(s).")
                 else:
@@ -620,7 +636,7 @@ async def unified_text_handler(client, message: Message):
                 await _finish_coupon_generation(message, user_id, devices)
             except (TypeError, ValueError):
                 admin_states[user_id] = "wait_coupon_custom_devices"
-                await message.reply("❌ Enter a whole number from 1 to 20 for maximum devices.")
+                await message.reply("❌ Enter a whole number from 1 to 30 for maximum devices.")
             return
 
         if state == "wait_dash_pic":
@@ -1974,6 +1990,7 @@ async def open_admin_panel_cb(client, callback: CallbackQuery):
         [InlineKeyboardButton("📝 Set Global Text", callback_data="adm_global_text")],
         [InlineKeyboardButton("🖥️ Server Monitor", callback_data="adm_server_monitor")],
         [InlineKeyboardButton("💎 Premium & Coupons", callback_data="adm_premium_panel")],
+        [InlineKeyboardButton("👑 All Premium Users", callback_data="adm_all_premium_users")],
         [InlineKeyboardButton("📱 Select Accounts by Phone", callback_data="adm_select_accounts_0")],
         [InlineKeyboardButton("🔙 Back to Dashboard", callback_data="back_home")]
     ])
@@ -2245,6 +2262,42 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
     elif data == "adm_bc":
         admin_states[user_id] = "wait_broadcast"
         await callback.message.reply("Send the broadcast message:")
+    elif data == "adm_all_premium_users":
+        now = _utcnow()
+        all_users = await users_col.find({
+            "$or": [
+                {"premium_expires_at": {"$exists": True}},
+                {"premium_active": True},
+                {"premium_source": {"$exists": True}},
+            ]
+        }).to_list(length=500)
+        active_users = []
+        expired_users = []
+        for u in all_users:
+            exp = _ensure_naive_utc(u.get("premium_expires_at"))
+            if exp and exp > now:
+                active_users.append((u, exp))
+            else:
+                expired_users.append((u, exp))
+        lines = [
+            "👑 **ALL PREMIUM USERS**",
+            "",
+            f"✅ Total Active Premium Users: `{len(active_users)}`",
+            f"⌛ Expired Premium Users: `{len(expired_users)}`",
+            "",
+        ]
+        for u, exp in active_users[:25]:
+            uname = f"@{u.get('username')}" if u.get("username") else "N/A"
+            exp_str = exp.strftime("%d %b %Y %H:%M UTC") if exp else "N/A"
+            lines.append(f"• ID: `{u.get('user_id')}` | {uname} | Expiry: `{exp_str}` | Status: Active ✅")
+        for u, exp in expired_users[:25]:
+            uname = f"@{u.get('username')}" if u.get("username") else "N/A"
+            exp_str = exp.strftime("%d %b %Y %H:%M UTC") if exp else "Expired"
+            lines.append(f"• ID: `{u.get('user_id')}` | {uname} | Expiry: `{exp_str}` | Status: Expired ❌")
+        if not active_users and not expired_users:
+            lines.append("No Premium user records found yet.")
+        await callback.message.reply("\n".join(lines), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="open_admin_panel")]]))
+        return
     elif data == "adm_premium_panel":
         active = await users_col.count_documents({"premium_expires_at": {"$gt": _utcnow()}})
         paid_user_ids = await subscriptions_col.distinct("user_id", {"source": "fampay_gmail"})
@@ -2391,6 +2444,16 @@ def _utcnow():
     return datetime.utcnow()
 
 
+def _ensure_naive_utc(dt):
+    if dt is None:
+        return None
+    if isinstance(dt, datetime):
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    return None
+
+
 def _parse_famapp_amount(body):
     match = re.search(
         r"(?:You have successfully received|successfully received)[\s\S]{0,180}?₹\s*([0-9,]+(?:\.[0-9]{1,2})?)",
@@ -2480,13 +2543,13 @@ async def has_active_premium(user_id):
     user = await users_col.find_one({"user_id": user_id}, {"premium_expires_at": 1, "owner_approved": 1})
     if not user:
         return False
-    expiry = user.get("premium_expires_at")
+    expiry = _ensure_naive_utc(user.get("premium_expires_at"))
     return bool(expiry and expiry > _utcnow())
 
 
 async def premium_remaining_text(user_id):
     user = await users_col.find_one({"user_id": user_id}) or {}
-    expiry = user.get("premium_expires_at")
+    expiry = _ensure_naive_utc(user.get("premium_expires_at"))
     if expiry and expiry > _utcnow():
         remaining = max(0, (expiry - _utcnow()).days)
         return f"✅ Premium Active\n📅 Expires: `{expiry.strftime('%d %b %Y %H:%M UTC')}`\n⏳ Approx. days left: `{remaining}`"
@@ -2613,7 +2676,7 @@ async def ensure_premium_or_prompt(callback):
 async def activate_premium(user_id, days, source, payment_id=None, coupon_code=None):
     now = _utcnow()
     user = await users_col.find_one({"user_id": user_id}) or {}
-    old_expiry = user.get("premium_expires_at")
+    old_expiry = _ensure_naive_utc(user.get("premium_expires_at"))
     start_from = old_expiry if old_expiry and old_expiry > now else now
     expiry = start_from + timedelta(days=int(days))
     await users_col.update_one(
@@ -2927,7 +2990,21 @@ async def manual_payment_decision_cb(client, callback):
         )
         if result.modified_count:
             await activate_premium(order["user_id"], int(order.get("subscription_days", PREMIUM_DAYS)), source="manual_admin", payment_id=order_id)
-            await callback.message.edit_caption((callback.message.caption or "") + "\n\n✅ **ACCEPTED**") if callback.message.photo else await callback.message.edit_text((callback.message.text or "") + "\n\n✅ **ACCEPTED**")
+            suffix = f"\n\n✅ **ACCEPTED by Admin `{callback.from_user.id}`**"
+            try:
+                await callback.message.edit_caption((callback.message.caption or "") + suffix, reply_markup=None) if callback.message.photo else await callback.message.edit_text((callback.message.text or "") + suffix, reply_markup=None)
+            except Exception:
+                pass
+            for ref in order.get("admin_notifications", []):
+                if ref.get("chat_id") == callback.message.chat.id and ref.get("message_id") == callback.message.id:
+                    continue
+                try:
+                    if ref.get("is_photo"):
+                        await bot.edit_message_caption(ref["chat_id"], ref["message_id"], caption=f"🧾 **MANUAL PAYMENT REVIEW**\nOrder: `{order_id}`" + suffix, reply_markup=None)
+                    else:
+                        await bot.edit_message_text(ref["chat_id"], ref["message_id"], text=f"🧾 **MANUAL PAYMENT REVIEW**\nOrder: `{order_id}`" + suffix, reply_markup=None)
+                except Exception:
+                    pass
             await callback.answer("Payment accepted")
         else:
             await callback.answer("Already processed", show_alert=True)
@@ -2937,8 +3014,30 @@ async def manual_payment_decision_cb(client, callback):
             {"$set": {"status": "rejected", "rejected_at": _utcnow(), "rejected_by": callback.from_user.id}},
         )
         if result.modified_count:
-            await bot.send_message(order["user_id"], "❌ **Payment Verification Failed**\n\nYour payment proof was not approved. Please check the payment details and contact support if you believe this is a mistake.")
-            await callback.message.edit_caption((callback.message.caption or "") + "\n\n❌ **REJECTED**") if callback.message.photo else await callback.message.edit_text((callback.message.text or "") + "\n\n❌ **REJECTED**")
+            try:
+                await bot.send_message(
+                    order["user_id"],
+                    "❌ **Payment Verification Failed**\n\n"
+                    f"Order ID: `{order_id}`\n"
+                    "Your payment proof could not be approved. Please double-check the payment details or contact support if you believe this is a mistake."
+                )
+            except Exception:
+                pass
+            suffix = f"\n\n❌ **REJECTED by Admin `{callback.from_user.id}`**"
+            try:
+                await callback.message.edit_caption((callback.message.caption or "") + suffix, reply_markup=None) if callback.message.photo else await callback.message.edit_text((callback.message.text or "") + suffix, reply_markup=None)
+            except Exception:
+                pass
+            for ref in order.get("admin_notifications", []):
+                if ref.get("chat_id") == callback.message.chat.id and ref.get("message_id") == callback.message.id:
+                    continue
+                try:
+                    if ref.get("is_photo"):
+                        await bot.edit_message_caption(ref["chat_id"], ref["message_id"], caption=f"🧾 **MANUAL PAYMENT REVIEW**\nOrder: `{order_id}`" + suffix, reply_markup=None)
+                    else:
+                        await bot.edit_message_text(ref["chat_id"], ref["message_id"], text=f"🧾 **MANUAL PAYMENT REVIEW**\nOrder: `{order_id}`" + suffix, reply_markup=None)
+                except Exception:
+                    pass
             await callback.answer("Payment rejected")
         else:
             await callback.answer("Already processed", show_alert=True)
@@ -3113,13 +3212,16 @@ async def subscription_maintenance_loop():
     while True:
         try:
             now = _utcnow()
-            expired_users = users_col.find({"premium_expires_at": {"$lte": now}, "premium_expires_at": {"$exists": True}})
+            expired_users = users_col.find({"premium_expires_at": {"$lte": now, "$exists": True}})
             async for user in expired_users:
                 uid = user.get("user_id")
                 if uid is None:
                     continue
+                exp = _ensure_naive_utc(user.get("premium_expires_at"))
+                if not exp or exp > now:
+                    continue
                 await lock_user_for_premium(uid, notify=True, reason="Subscription expired")
-                await users_col.update_one({"user_id": uid}, {"$unset": {"premium_expires_at": "", "premium_active": ""}})
+                await users_col.update_one({"user_id": uid}, {"$set": {"premium_active": False}, "$unset": {"premium_expires_at": ""}})
 
             grace_cutoff = now - timedelta(days=PREMIUM_GRACE_DAYS)
             due_users = users_col.find({"premium_required_at": {"$lte": grace_cutoff}, "premium_expires_at": {"$exists": False}})
@@ -3197,7 +3299,7 @@ async def initialize_subscription_system():
 async def _finish_coupon_generation(message, admin_user_id, max_devices):
     data = coupon_wizard_data.get(admin_user_id) or {}
     days = int(data.get("days", 0))
-    if not 1 <= days <= 3650 or not 1 <= int(max_devices) <= 20:
+    if not 1 <= days <= 3650 or not 1 <= int(max_devices) <= 30:
         await message.reply("❌ Coupon details invalid. Please start Generate Coupon again.")
         coupon_wizard_data.pop(admin_user_id, None)
         admin_states.pop(admin_user_id, None)
