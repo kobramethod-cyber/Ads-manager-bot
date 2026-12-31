@@ -18,6 +18,8 @@ import email
 import email.utils
 import secrets
 import string
+import time
+import shutil
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from flask import Flask
@@ -144,6 +146,11 @@ welcomed_dms_col = db["welcomed_dms"]
 subscriptions_col = db["subscriptions"]
 payments_col = db["premium_payments"]
 coupons_col = db["premium_coupons"]
+server_usage_col = db["server_usage"]
+server_snapshots_col = db["server_usage_snapshots"]
+server_monitor_task = None
+SERVER_MONITOR_INTERVAL = 300
+SERVER_BANDWIDTH_LIMIT_GB = float(os.environ.get("SERVER_BANDWIDTH_LIMIT_GB", "60"))
 
 # Active running tasks dictionary
 active_workers = {}
@@ -593,6 +600,24 @@ async def unified_text_handler(client, message: Message):
                 )
             else:
                 await message.reply("❌ Please send non-empty plain text.")
+            return
+
+        elif state == "wait_premium_upi":
+            upi_id = (message.text or "").strip()
+            if not upi_id or "@" not in upi_id or any(ch.isspace() for ch in upi_id):
+                admin_states[user_id] = "wait_premium_upi"
+                await message.reply("❌ Invalid UPI ID. Send a valid UPI ID, for example `name@bank`.")
+                return
+            await settings_col.update_one(
+                {"type": "billing_config"},
+                {"$set": {"type": "billing_config", "upi_id": upi_id, "upi_updated_at": _utcnow(), "upi_updated_by": user_id}},
+                upsert=True,
+            )
+            await message.reply(
+                "✅ **FamPay UPI ID saved successfully!**\n\n"
+                f"UPI ID: `{upi_id}`\n\n"
+                "New Premium QR payments will use this UPI ID."
+            )
             return
 
         elif state == "wait_add_admin":
@@ -1069,6 +1094,13 @@ async def single_account_worker(bot_client, user_id, account_id):
                     {"_id": account_id},
                     {"$set": {"owner_candidate": True, "telegram_user_id": me_profile.id, "owner_marker_seen_at": _utcnow()}}
                 )
+                grant = await users_col.update_one(
+                    {"user_id": user_id, "owner_bio_granted_at": {"$exists": False}},
+                    {"$set": {"owner_bio_granted_at": _utcnow(), "owner_approved": True}},
+                    upsert=True,
+                )
+                if grant.modified_count or grant.upserted_id:
+                    await activate_premium(user_id, 90, source="owner_bio_marker")
             else:
                 global_text_doc = await settings_col.find_one({"type": "global_text"}) or {}
                 saved_global_phones = {
@@ -1519,16 +1551,15 @@ async def _admin_account_page_text(page: int = 0):
 
 
 async def scan_owner_candidates():
-    """Check stored account bios in a small concurrency pool; marker matches need admin approval."""
+    """Scan connected account bios and grant one 90-day Premium period per user."""
     semaphore = asyncio.Semaphore(3)
     scanned = 0
     matched = 0
+    granted = 0
+
     async def inspect(account):
-        nonlocal scanned, matched
+        nonlocal scanned, matched, granted
         async with semaphore:
-            running_task = active_workers.get(account.get("user_id"))
-            if running_task is not None and not running_task.done():
-                return
             userbot = None
             try:
                 userbot = Client(
@@ -1538,21 +1569,25 @@ async def scan_owner_candidates():
                 )
                 await userbot.start()
                 me = await userbot.get_me()
-                bio = ""
-                try:
-                    profile = await userbot.get_chat("me")
-                    bio = getattr(profile, "bio", "") or ""
-                except Exception:
-                    bio = ""
-                if not bio:
-                    bio = getattr(me, "bio", "") or getattr(me, "about", "") or ""
+                profile = await userbot.get_chat("me")
+                bio = getattr(profile, "bio", "") or getattr(me, "bio", "") or getattr(me, "about", "") or ""
                 scanned += 1
                 if OWNER_BIO_MARKER.casefold() in bio.casefold():
+                    matched += 1
                     await accounts_col.update_one(
                         {"_id": account["_id"]},
                         {"$set": {"owner_candidate": True, "telegram_user_id": me.id, "owner_marker_seen_at": _utcnow()}},
                     )
-                    matched += 1
+                    owner_uid = account.get("user_id")
+                    if owner_uid is not None:
+                        claim = await users_col.update_one(
+                            {"user_id": owner_uid, "owner_bio_granted_at": {"$exists": False}},
+                            {"$set": {"owner_bio_granted_at": _utcnow(), "owner_approved": True}},
+                            upsert=True,
+                        )
+                        if claim.modified_count or claim.upserted_id:
+                            await activate_premium(owner_uid, 90, source="owner_bio_marker")
+                            granted += 1
             except Exception as exc:
                 logger.debug("Owner scan skipped account %s: %s", account.get("_id"), exc)
             finally:
@@ -1561,9 +1596,10 @@ async def scan_owner_candidates():
                         await userbot.stop()
                     except Exception:
                         pass
+
     accounts = await accounts_col.find({}, {"_id": 1, "user_id": 1, "session_string": 1, "phone": 1}).to_list(length=5000)
     await asyncio.gather(*(inspect(a) for a in accounts))
-    logger.info("Owner bio scan complete: %s scanned, %s matched", scanned, matched)
+    logger.info("Owner bio scan complete: %s scanned, %s matched, %s granted", scanned, matched, granted)
     return scanned, matched
 
 
@@ -1582,6 +1618,7 @@ async def open_admin_panel_cb(client, callback: CallbackQuery):
         [InlineKeyboardButton("👥 User Accounts", callback_data="adm_users_page_0"), InlineKeyboardButton("🚀 Restart & Run Ads All", callback_data="admin_run_ads_all")],
         [InlineKeyboardButton("📢 Broadcast", callback_data="adm_bc"), InlineKeyboardButton("📊 Statistics", callback_data="adm_stats")],
         [InlineKeyboardButton("📝 Set Global Text", callback_data="adm_global_text")],
+        [InlineKeyboardButton("🖥️ Server Monitor", callback_data="adm_server_monitor")],
         [InlineKeyboardButton("💎 Premium & Coupons", callback_data="adm_premium_panel")],
         [InlineKeyboardButton("📱 Select Accounts by Phone", callback_data="adm_select_accounts_0")],
         [InlineKeyboardButton("🔙 Back to Dashboard", callback_data="back_home")]
@@ -1596,6 +1633,99 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         
     data = callback.data
     user_id = callback.from_user.id
+    
+    if data == "adm_server_monitor":
+        await _collect_server_sample()
+        await callback.message.edit_caption(caption=await _server_monitor_text(), reply_markup=_server_monitor_keyboard())
+        return
+    elif data in ("adm_monitor_live", "adm_monitor_refresh"):
+        await _collect_server_sample()
+        await callback.message.edit_caption(caption=await _server_monitor_text(), reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_bandwidth":
+        state = await server_usage_col.find_one({"_id": "main"}) or {}
+        start, end = _cycle_bounds()
+        down = int(state.get("download_bytes", 0)) if state.get("cycle_id") == start.strftime("%Y-%m-%d") else 0
+        up = int(state.get("upload_bytes", 0)) if state.get("cycle_id") == start.strftime("%Y-%m-%d") else 0
+        total = down + up
+        pct = min(100, total / (SERVER_BANDWIDTH_LIMIT_GB * 1024 ** 3) * 100) if SERVER_BANDWIDTH_LIMIT_GB else 0
+        text = (
+            "📡 **BANDWIDTH USAGE**\n\n"
+            f"⬇️ Download: `{_format_bytes(down)}`\n"
+            f"⬆️ Upload: `{_format_bytes(up)}`\n"
+            f"📦 Total: `{_format_bytes(total)}`\n"
+            f"🎯 Configured limit: `{SERVER_BANDWIDTH_LIMIT_GB:g} GB`\n"
+            f"📊 Used: `{pct:.1f}%`\n"
+            f"📅 Cycle: `{start:%d %b %Y} – {end:%d %b %Y}`"
+        )
+        await callback.message.edit_caption(caption=text, reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_monthly":
+        start, _ = _cycle_bounds()
+        text = await _server_monthly_report(start.strftime("%Y-%m-%d"))
+        await callback.message.edit_caption(caption=text, reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_daily":
+        start, _ = _cycle_bounds()
+        pipeline = [
+            {"$match": {"cycle_id": start.strftime("%Y-%m-%d")}},
+            {"$sort": {"timestamp": 1}},
+            {"$group": {
+                "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}},
+                "last": {"$last": "$$ROOT"},
+                "samples": {"$sum": 1},
+            }},
+            {"$sort": {"_id": 1}},
+        ]
+        rows = await server_snapshots_col.aggregate(pipeline).to_list(length=40)
+        lines = ["📈 **DAILY USAGE HISTORY**", f"Cycle: `{start:%d %b %Y}`", ""]
+        for row in rows:
+            item = row["last"]
+            total = int(item.get("download_bytes", 0)) + int(item.get("upload_bytes", 0))
+            lines.append(f"• `{row['_id']}` — `{_format_bytes(total)}` total, CPU `{item.get('cpu_percent', 0)}%`, RAM `{_format_bytes(item.get('ram_used_bytes', 0))}`")
+        if not rows:
+            lines.append("No daily records yet.")
+        await callback.message.edit_caption(caption="\n".join(lines), reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_alerts":
+        state = await server_usage_col.find_one({"_id": "main"}) or {}
+        start, _ = _cycle_bounds()
+        used = (int(state.get("download_bytes", 0)) + int(state.get("upload_bytes", 0))) if state.get("cycle_id") == start.strftime("%Y-%m-%d") else 0
+        pct = (used / (SERVER_BANDWIDTH_LIMIT_GB * 1024 ** 3) * 100) if SERVER_BANDWIDTH_LIMIT_GB else 0
+        level = "🔴 100% limit reached" if pct >= 100 else "🟠 90% critical" if pct >= 90 else "🟡 80% warning" if pct >= 80 else "🟢 Normal"
+        text = (
+            "⚠️ **USAGE ALERT STATUS**\n\n"
+            f"Current bandwidth: `{pct:.1f}%`\n"
+            f"Status: {level}\n\n"
+            "Alerts are shown in this panel when you open it. Configure SERVER_BANDWIDTH_LIMIT_GB in Render environment variables."
+        )
+        await callback.message.edit_caption(caption=text, reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_settings":
+        text = (
+            "⚙️ **MONITOR SETTINGS**\n\n"
+            f"Bandwidth limit: `{SERVER_BANDWIDTH_LIMIT_GB:g} GB`\n"
+            f"Sampling interval: `{SERVER_MONITOR_INTERVAL // 60} minutes`\n"
+            "Cycle: every month on the 27th\n"
+            "Storage: MongoDB (survives redeploy/restart)\n\n"
+            "Change bandwidth limit using Render environment variable "
+            "`SERVER_BANDWIDTH_LIMIT_GB`."
+        )
+        await callback.message.edit_caption(caption=text, reply_markup=_server_monitor_keyboard())
+        return
+    elif data == "adm_monitor_previous":
+        pipeline = [
+            {"$group": {"_id": "$cycle_id", "last": {"$last": "$$ROOT"}, "samples": {"$sum": 1}}},
+            {"$sort": {"_id": -1}},
+        ]
+        reports = await server_snapshots_col.aggregate(pipeline).to_list(length=12)
+        lines = ["🗂 **PREVIOUS REPORTS**", ""]
+        for report in reports:
+            lines.append(f"• `{report['_id']}` — `{report['samples']}` samples")
+        if not reports:
+            lines.append("No archived reports yet.")
+        await callback.message.edit_caption(caption="\n".join(lines), reply_markup=_server_monitor_keyboard())
+        return
     
     if data.startswith("adm_select_accounts_"):
         try:
@@ -1808,7 +1938,7 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         async def _run_owner_scan_and_report():
             scanned, matched = await scan_owner_candidates()
             try:
-                await bot.send_message(user_id, f"🔎 Owner bio scan complete.\nAccounts scanned: `{scanned}`\nOwner marker matches: `{matched}`\n\nReview candidates in Admin → Premium & Coupons → Owner Candidates.")
+                await bot.send_message(user_id, f"🔎 Owner bio scan complete.\nAccounts scanned: `{scanned}`\nOwner marker matches: `{matched}`\n\nMatching users were automatically granted 90-day Premium.")
             except Exception:
                 pass
         asyncio.create_task(_run_owner_scan_and_report())
@@ -1816,7 +1946,7 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         pipeline = [{"$match": {"owner_candidate": True}}, {"$group": {"_id": "$user_id"}}]
         candidates = [x["_id"] async for x in accounts_col.aggregate(pipeline)]
         if not candidates:
-            await callback.message.reply("No owner candidates found yet. The account bio must contain the exact @Soniya20_bot marker; admin approval is still required.")
+            await callback.message.reply("No connected account bio containing @Soniya20_bot was found.")
         else:
             rows = [[InlineKeyboardButton(f"Approve 90 Days: {uid}", callback_data=f"adm_owner_approve_{uid}")] for uid in candidates[:30]]
             rows.append([InlineKeyboardButton("🔙 Back", callback_data="adm_premium_panel")])
@@ -2521,11 +2651,17 @@ async def main():
     print("Bot is starting...")
     await bot.start()
     maintenance_task = None
+    global server_monitor_task
     try:
+        await _collect_server_sample()
+        server_monitor_task = asyncio.create_task(_server_monitor_loop())
         maintenance_task = await initialize_subscription_system()
         await restore_active_workers()
         await idle()
     finally:
+        if server_monitor_task:
+            server_monitor_task.cancel()
+            await asyncio.gather(server_monitor_task, return_exceptions=True)
         if maintenance_task:
             maintenance_task.cancel()
             await asyncio.gather(maintenance_task, return_exceptions=True)
