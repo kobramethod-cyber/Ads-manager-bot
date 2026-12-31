@@ -341,6 +341,7 @@ async def show_dashboard(message_or_query, edit=False):
         [InlineKeyboardButton("🖼️ Change Profile Photo", callback_data="change_profile_photo")],
         [InlineKeyboardButton("🤖 Auto Reply Settings", callback_data="auto_reply")],
         [InlineKeyboardButton("▶️ Run Ads", callback_data="run_ads"), InlineKeyboardButton("⏹ Stop Ads", callback_data="stop_ads")],
+        [InlineKeyboardButton("💎 Buy Premium", callback_data="premium_buy")],
         [InlineKeyboardButton("ℹ️ About Bot", callback_data="about_bot")]
     ]
 
@@ -2159,11 +2160,30 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
                 [InlineKeyboardButton("⏸ Deactivate Coupon", callback_data="adm_coupon_deactivate")],
                 [InlineKeyboardButton("🗑 Delete Coupon", callback_data="adm_coupon_delete")],
                 [InlineKeyboardButton("💳 Set FamPay UPI ID", callback_data="adm_set_upi")],
+                [InlineKeyboardButton("📋 Copy Buy Premium Link", callback_data="adm_copy_premium_link")],
                 [InlineKeyboardButton("🔎 Scan Owner Bios", callback_data="adm_owner_scan")],
                 [InlineKeyboardButton("👑 Owner Candidates", callback_data="adm_owner_candidates")],
                 [InlineKeyboardButton("🔙 Back", callback_data="open_admin_panel")],
             ])
         )
+    elif data == "adm_copy_premium_link":
+        if not await is_admin(user_id):
+            await callback.answer("Not authorized", show_alert=True)
+            return
+        try:
+            me = await client.get_me()
+            if not me.username:
+                await callback.message.reply("❌ Bot username nahi mila. BotFather mein username set karo.")
+                return
+            premium_link = f"https://t.me/{me.username}?start=premium"
+            await callback.message.reply(
+                "📋 **Buy Premium Link**\n\n"
+                "Is link ko copy karke broadcast ya users ko share kar sakte ho:\n\n"
+                f"`{premium_link}`"
+            )
+        except Exception as exc:
+            logger.exception("Could not generate Buy Premium link")
+            await callback.message.reply(f"❌ Link generate nahi hua: `{str(exc)[:160]}`")
     elif data == "adm_coupon_generate":
         admin_states[user_id] = "wait_coupon_generate"
         await callback.message.reply("Send: `DAYS MAX_USERS [COUPON_EXPIRY_DAYS]`\nExample: `30 50 7`")
@@ -2379,7 +2399,25 @@ async def lock_user_for_premium(user_id, notify=False, reason="Premium subscript
                 "You have 3 days to activate Premium before saved bot data is cleaned up.",
                 reply_markup=premium_keyboard(),
             )
+        except FloodWait as exc:
+            # Never continue a bulk notification burst after Telegram rate-limits us.
+            await users_col.update_one(
+                {"user_id": user_id},
+                {"$set": {"premium_notice_pending": True}},
+                upsert=True,
+            )
+            logger.warning(
+                "Premium notice for user %s deferred by Telegram FloodWait (%ss)",
+                user_id, getattr(exc, "value", "unknown"),
+            )
         except Exception as exc:
+            error_text = str(exc)
+            if "USER_IS_BLOCKED" in error_text or "INPUT_USER_DEACTIVATED" in error_text:
+                await users_col.update_one(
+                    {"user_id": user_id},
+                    {"$set": {"premium_notice_pending": False, "premium_notice_skipped": error_text[:160]}},
+                    upsert=True,
+                )
             logger.info("Could not notify user %s about Premium: %s", user_id, exc)
 
 
@@ -2754,6 +2792,54 @@ async def _delete_inactive_account(account):
         pass
 
 
+async def premium_notification_loop():
+    """Send queued Premium notices slowly and stop on Telegram FloodWait."""
+    while True:
+        try:
+            user = await users_col.find_one({"premium_notice_pending": True})
+            if not user:
+                await asyncio.sleep(10)
+                continue
+            uid = user.get("user_id")
+            if not isinstance(uid, int):
+                await users_col.update_one({"_id": user["_id"]}, {"$set": {"premium_notice_pending": False}})
+                continue
+            try:
+                await bot.send_message(
+                    uid,
+                    "⚠️ **Premium Subscription Required**\n\n"
+                    "Your running advertisements have been stopped.\n"
+                    "Purchase Premium for ₹15 / 30 Days or redeem an admin coupon.\n\n"
+                    "You have 3 days to activate Premium before saved bot data is cleaned up.",
+                    reply_markup=premium_keyboard(),
+                )
+                await users_col.update_one(
+                    {"user_id": uid},
+                    {"$set": {"premium_notice_pending": False, "premium_notice_sent": True},
+                     "$unset": {"premium_notice_skipped": ""}},
+                )
+                await asyncio.sleep(1.5)
+            except FloodWait as exc:
+                wait_seconds = max(1, int(getattr(exc, "value", 60))) + 5
+                logger.warning("Premium notification queue paused for Telegram FloodWait: %ss", wait_seconds)
+                await asyncio.sleep(wait_seconds)
+            except Exception as exc:
+                error_text = str(exc)
+                if "USER_IS_BLOCKED" in error_text or "INPUT_USER_DEACTIVATED" in error_text:
+                    await users_col.update_one(
+                        {"user_id": uid},
+                        {"$set": {"premium_notice_pending": False, "premium_notice_skipped": error_text[:160]}},
+                    )
+                else:
+                    logger.warning("Premium notification failed for user %s: %s", uid, exc)
+                    await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Premium notification queue error")
+            await asyncio.sleep(10)
+
+
 async def subscription_maintenance_loop():
     while True:
         try:
@@ -2806,13 +2892,27 @@ async def initialize_subscription_system():
                 old_ids.add(item["_id"])
         for uid in old_ids:
             if not await has_active_premium(uid):
-                await lock_user_for_premium(uid, notify=True, reason="New paid subscription rollout")
-                await asyncio.sleep(0.1)
+                await lock_user_for_premium(uid, notify=False, reason="New paid subscription rollout")
+                await users_col.update_one(
+                    {"user_id": uid},
+                    {"$set": {"premium_notice_pending": True}},
+                    upsert=True,
+                )
         await settings_col.update_one(
             {"type": "premium_rollout"},
             {"$set": {"type": "premium_rollout", "done": True, "completed_at": _utcnow()}},
             upsert=True,
         )
+
+    # Queue one Premium notice for unpaid users; delivery is handled at a safe pace.
+    async for unpaid in users_col.find(
+        {"premium_expires_at": {"$exists": False}, "premium_notice_sent": {"$ne": True},
+         "premium_notice_skipped": {"$exists": False}},
+        {"user_id": 1},
+    ):
+        uid = unpaid.get("user_id")
+        if isinstance(uid, int):
+            await users_col.update_one({"user_id": uid}, {"$set": {"premium_notice_pending": True}})
 
     # Resume unexpired payment checks after a redeploy; stored Gmail UID baselines remain valid.
     async for order in payments_col.find({"status": "pending", "expires_at": {"$gt": _utcnow()}}).limit(100):
@@ -2919,6 +3019,7 @@ async def main():
             )
             await asyncio.sleep(wait_seconds)
     maintenance_task = None
+    premium_notice_task = None
     global server_monitor_task
     try:
         try:
@@ -2927,6 +3028,7 @@ async def main():
             logger.exception("Initial server monitor sample failed; bot will continue starting")
         server_monitor_task = asyncio.create_task(_server_monitor_loop())
         maintenance_task = await initialize_subscription_system()
+        premium_notice_task = asyncio.create_task(premium_notification_loop())
         await restore_active_workers()
         await idle()
     finally:
@@ -2936,6 +3038,9 @@ async def main():
         if maintenance_task:
             maintenance_task.cancel()
             await asyncio.gather(maintenance_task, return_exceptions=True)
+        if premium_notice_task:
+            premium_notice_task.cancel()
+            await asyncio.gather(premium_notice_task, return_exceptions=True)
         for task in active_workers.values():
             task.cancel()
         if active_workers:
