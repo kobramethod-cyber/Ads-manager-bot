@@ -30,6 +30,7 @@ from pyrogram.raw.functions.messages import GetDialogs
 from pyrogram.raw.functions.account import UpdateProfile
 from pyrogram.raw.types import InputPeerEmpty
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import PyMongoError
 
 # Actual Bot API button colours are applied after Pyrogram sends/edits
 # the keyboard. Pyrogram's MTProto markup does not expose the style field.
@@ -96,7 +97,6 @@ def _install_coloured_buttons():
                 markup = kwargs.get("reply_markup")
                 result = await original_method(self, *args, **kwargs)
                 if isinstance(markup, InlineKeyboardMarkup):
-                    # Styling is cosmetic; do not hold up the user's callback response.
                     asyncio.create_task(_apply_button_colours(result or self, markup))
                 return result
             return coloured
@@ -119,6 +119,10 @@ PRIMARY_ADMIN_ID = 1936430807
 
 PORT = int(os.environ.get("PORT", "8080"))
 
+# Timezone constants (UTC storage, IST display)
+UTC = timezone.utc
+IST = timezone(timedelta(hours=5, minutes=30))
+
 # Initialize Flask for Uptime
 app_flask = Flask(__name__)
 
@@ -133,7 +137,13 @@ def run_flask():
 bot = Client("ads_manager_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
 
 # Initialize Database
-mongo_client = AsyncIOMotorClient(MONGO_URI, maxPoolSize=50, minPoolSize=5, serverSelectionTimeoutMS=5000, connectTimeoutMS=10000)
+mongo_client = AsyncIOMotorClient(
+    MONGO_URI,
+    maxPoolSize=50,
+    minPoolSize=5,
+    serverSelectionTimeoutMS=5000,
+    connectTimeoutMS=10000,
+)
 db = mongo_client["ads_manager_database"]
 users_col = db["users"]
 accounts_col = db["accounts"]
@@ -149,6 +159,7 @@ coupons_col = db["premium_coupons"]
 server_usage_col = db["server_usage"]
 server_snapshots_col = db["server_usage_snapshots"]
 server_monitor_task = None
+subscription_maintenance_task = None
 SERVER_MONITOR_INTERVAL = 300
 SERVER_BANDWIDTH_LIMIT_GB = float(os.environ.get("SERVER_BANDWIDTH_LIMIT_GB", "60"))
 
@@ -165,8 +176,87 @@ PREMIUM_PRICE = Decimal("15.00")
 PREMIUM_DAYS = 30
 PREMIUM_GRACE_DAYS = 3
 INACTIVE_ACCOUNT_DAYS = 7
+SUPPORTED_PLANS = (1, 30, 60, 90)
 OWNER_BIO_MARKER = "@Soniya20_bot"
 FAMPAY_SENDER = "no-reply@famapp.in"
+
+
+def _normalize_user_id(user_id):
+    if isinstance(user_id, int):
+        return user_id
+    if isinstance(user_id, str):
+        cleaned = user_id.strip()
+        if re.fullmatch(r"-?\d+", cleaned):
+            return int(cleaned)
+    return user_id
+
+
+def _user_id_query(user_id):
+    norm = _normalize_user_id(user_id)
+    variants = {user_id, norm}
+    if isinstance(norm, int):
+        variants.add(str(norm))
+    variants = [v for v in variants if v is not None]
+    if len(variants) == 1:
+        return {"user_id": variants[0]}
+    return {"user_id": {"$in": variants}}
+
+
+def _utcnow_aware() -> datetime:
+    return datetime.now(UTC)
+
+
+def _utcnow() -> datetime:
+    """Return timezone-aware UTC now (consistent UTC timestamp across Python/MongoDB)."""
+    return _utcnow_aware()
+
+
+def _ensure_aware_utc(dt):
+    if dt is None:
+        return None
+    if isinstance(dt, datetime):
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    if isinstance(dt, str):
+        try:
+            parsed = datetime.fromisoformat(dt)
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+        except ValueError:
+            return None
+    return None
+
+
+def _ensure_naive_utc(dt):
+    aware = _ensure_aware_utc(dt)
+    return aware.replace(tzinfo=None) if aware else None
+
+
+def _format_ist(dt, fmt="%d %b %Y, %I:%M %p IST") -> str:
+    aware = _ensure_aware_utc(dt)
+    if not aware:
+        return "N/A"
+    return aware.astimezone(IST).strftime(fmt)
+
+
+def _parse_positive_days(raw_value):
+    if isinstance(raw_value, bool):
+        return None
+    try:
+        days = int(str(raw_value).strip())
+    except (TypeError, ValueError):
+        return None
+    if days < 1 or days > 3650:
+        return None
+    return days
+
+
+def _plan_label(days: int, is_custom: bool = False) -> str:
+    days = int(days)
+    if is_custom or days not in SUPPORTED_PLANS:
+        return f"Custom Plan ({days} {'Day' if days == 1 else 'Days'})"
+    return f"Premium – {days} {'Day' if days == 1 else 'Days'}"
+
 
 # Permanently frozen, deleted, or revoked Telegram sessions are removed
 # from the hosted-account database and every phone-based selection.
@@ -188,7 +278,8 @@ def _is_dead_account_error(error):
 
 async def _remove_dead_account(user_id, account_id, account, reason):
     """Remove a permanently unusable Telegram account from all bot views."""
-    result = await accounts_col.delete_one({"_id": account_id, "user_id": user_id})
+    uid = _normalize_user_id(user_id)
+    result = await accounts_col.delete_one({"_id": account_id, **_user_id_query(uid)})
     if not result.deleted_count:
         return False
 
@@ -208,11 +299,11 @@ async def _remove_dead_account(user_id, account_id, account, reason):
 
     logger.warning(
         "Removed unusable Telegram account %s for user %s (%s): %s",
-        phone or account_id, user_id, account_id, reason
+        phone or account_id, uid, account_id, reason
     )
     try:
         await bot.send_message(
-            user_id,
+            uid,
             f"🗑 **Account Removed Automatically**\n\n"
             f"Account: `{phone or 'Unknown'}`\n"
             "Reason: Telegram account is frozen, deleted, or its session is revoked.\n"
@@ -235,10 +326,15 @@ DEFAULT_DASHBOARD_TEXT = (
 
 # --- Helper Functions ---
 async def is_admin(user_id: int):
-    if user_id == PRIMARY_ADMIN_ID:
+    uid = _normalize_user_id(user_id)
+    if uid == PRIMARY_ADMIN_ID:
         return True
-    admin = await admins_col.find_one({"user_id": user_id})
-    return bool(admin)
+    try:
+        admin = await admins_col.find_one(_user_id_query(uid))
+        return bool(admin)
+    except PyMongoError:
+        logger.exception("Admin lookup failed for %s", uid)
+        return False
 
 
 async def get_all_admin_ids():
@@ -281,26 +377,29 @@ async def get_dashboard_config():
 # --- /start Command & Welcome Feature ---
 @bot.on_message(filters.command("start") & filters.private)
 async def start_handler(client, message: Message):
-    user_id = message.from_user.id
+    user_id = _normalize_user_id(message.from_user.id)
     first_name = message.from_user.first_name or "User"
     username = message.from_user.username or ""
+    now = _utcnow_aware()
     
-    user_exists = await users_col.find_one({"user_id": user_id})
+    user_exists = await users_col.find_one(_user_id_query(user_id))
     
     if not user_exists:
         await users_col.insert_one({
             "user_id": user_id, 
             "first_name": first_name, 
             "username": username, 
-            "joined_date": message.date, 
-            "bio_set": False
+            "joined_date": now, 
+            "bio_set": False,
+            "premium_active": False,
+            "payment_status": "none",
+            "premium_notice_sent": False,
         })
-
-    await users_col.update_one(
-        {"user_id": user_id},
-        {"$set": {"first_name": first_name, "username": username}},
-        upsert=True
-    )
+    else:
+        await users_col.update_one(
+            {"_id": user_exists["_id"]},
+            {"$set": {"user_id": user_id, "first_name": first_name, "username": username}},
+        )
 
     not_joined = await check_forcesub(client, user_id)
     if not_joined and not await is_admin(user_id):
@@ -322,23 +421,23 @@ async def start_handler(client, message: Message):
 # --- Dashboard View ---
 async def show_dashboard(message_or_query, edit=False):
     if isinstance(message_or_query, CallbackQuery):
-        user_id = message_or_query.from_user.id
+        user_id = _normalize_user_id(message_or_query.from_user.id)
         msg = message_or_query.message
     else:
-        user_id = message_or_query.from_user.id
+        user_id = _normalize_user_id(message_or_query.from_user.id)
         msg = message_or_query
 
-    acc_count, ad_data, settings, premium_active = await asyncio.gather(
-        accounts_col.count_documents({"user_id": user_id}),
-        ads_col.find_one({"user_id": user_id}),
-        settings_col.find_one({"user_id": user_id}),
-        has_active_premium(user_id),
+    acc_count, ad_data, settings, premium_state = await asyncio.gather(
+        accounts_col.count_documents(_user_id_query(user_id)),
+        ads_col.find_one(_user_id_query(user_id)),
+        settings_col.find_one(_user_id_query(user_id)),
+        validate_premium_subscription(user_id),
     )
     settings = settings or {"interval": 300, "ad_status": "Stopped ⛔", "auto_reply": False}
     service_status = "Set ✅" if ad_data else "Not set ❌"
     ad_status = settings.get("ad_status", "Stopped ⛔")
     interval = settings.get("interval", 300)
-    plan_status = "Premium" if premium_active else "Required"
+    plan_status = "Premium" if premium_state.get("active") else "Required"
     
     dash_pic, text_template = await get_dashboard_config()
 
@@ -396,11 +495,11 @@ async def check_forcesub_cb(client, callback: CallbackQuery):
 # --- Manage Accounts Flow ---
 @bot.on_callback_query(filters.regex("manage_accounts"))
 async def manage_accounts_cb(client, callback: CallbackQuery):
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     if await ensure_premium_or_prompt(callback):
         return
     await callback.answer()
-    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=30)
+    accounts = await accounts_col.find(_user_id_query(user_id)).to_list(length=30)
     
     if not accounts:
         keyboard = InlineKeyboardMarkup([
@@ -421,12 +520,12 @@ async def manage_accounts_cb(client, callback: CallbackQuery):
 
 @bot.on_callback_query(filters.regex(r"^rem_acc_"))
 async def remove_account_cb(client, callback: CallbackQuery):
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     if await ensure_premium_or_prompt(callback):
         return
     phone = callback.data.replace("rem_acc_", "")
     
-    await accounts_col.delete_one({"user_id": user_id, "phone": phone})
+    await accounts_col.delete_one({**_user_id_query(user_id), "phone": phone})
     
     if user_id in active_workers:
         active_workers[user_id].cancel()
@@ -437,11 +536,11 @@ async def remove_account_cb(client, callback: CallbackQuery):
 
 @bot.on_callback_query(filters.regex("add_account"))
 async def add_account_cb(client, callback: CallbackQuery):
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     if await ensure_premium_or_prompt(callback):
         return
-    acc_count = await accounts_col.count_documents({"user_id": user_id})
-    user_doc = await users_col.find_one({"user_id": user_id}) or {}
+    acc_count = await accounts_col.count_documents(_user_id_query(user_id))
+    user_doc = await users_col.find_one(_user_id_query(user_id)) or {}
     account_limit = max(1, min(30, int(user_doc.get("premium_max_devices", 20) or 20)))
     if acc_count >= account_limit:
         await callback.answer(f"⚠️ Your plan allows a maximum of {account_limit} hosted account(s).", show_alert=True)
@@ -453,7 +552,7 @@ async def add_account_cb(client, callback: CallbackQuery):
 # --- Set Welcome Setup ---
 @bot.on_callback_query(filters.regex("set_welcome"))
 async def set_welcome_cb(client, callback: CallbackQuery):
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     if await ensure_premium_or_prompt(callback):
         return
     await callback.answer()
@@ -469,7 +568,7 @@ async def set_welcome_cb(client, callback: CallbackQuery):
 # Unified Text/Media Router
 @bot.on_message(filters.private & (filters.text | filters.photo | filters.video))
 async def unified_text_handler(client, message: Message):
-    user_id = message.from_user.id
+    user_id = _normalize_user_id(message.from_user.id)
 
     # Profile changes are applied only to the account selected by this user.
     profile_session = temp_sessions.get(user_id, {})
@@ -484,7 +583,7 @@ async def unified_text_handler(client, message: Message):
             await message.reply("❌ Telegram profile name must be 64 characters or fewer.")
             return
         account_id = profile_session.get("account_id")
-        account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+        account = await accounts_col.find_one({"_id": account_id, **_user_id_query(user_id)})
         if not account:
             temp_sessions.pop(user_id, None)
             await message.reply("❌ Selected account was not found.")
@@ -515,7 +614,7 @@ async def unified_text_handler(client, message: Message):
             await message.reply("❌ Please send a photo.")
             return
         account_id = profile_session.get("account_id")
-        account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+        account = await accounts_col.find_one({"_id": account_id, **_user_id_query(user_id)})
         if not account:
             temp_sessions.pop(user_id, None)
             await message.reply("❌ Selected account was not found.")
@@ -549,12 +648,13 @@ async def unified_text_handler(client, message: Message):
     
     # Manual UPI proof submission for orders created with a non-FamPay UPI ID.
     if message.photo or (message.text and re.fullmatch(r"[A-Za-z0-9-]{8,40}", message.text.strip())):
+        now_utc = _utcnow_aware()
         manual_order = await payments_col.find_one({
-            "user_id": user_id, "status": "pending", "verification_mode": "manual",
-            "expires_at": {"$gt": _utcnow()},
+            **_user_id_query(user_id), "status": "pending", "verification_mode": "manual",
+            "expires_at": {"$gt": now_utc},
         }, sort=[("created_at", -1)])
         if manual_order:
-            proof = {"proof_submitted_at": _utcnow()}
+            proof = {"proof_submitted_at": now_utc}
             if message.photo:
                 proof["proof_photo_file_id"] = message.photo.file_id
                 proof["proof_type"] = "screenshot"
@@ -608,24 +708,64 @@ async def unified_text_handler(client, message: Message):
         state = admin_states[user_id]
         del admin_states[user_id]
 
+        if state == "wait_grant_premium_user":
+            target_uid = _normalize_user_id(message.text)
+            if not isinstance(target_uid, int):
+                admin_states[user_id] = "wait_grant_premium_user"
+                await message.reply("❌ Send a valid numeric Telegram User ID.")
+                return
+            coupon_wizard_data[user_id] = {"target_user_id": target_uid}
+            admin_states[user_id] = "wait_grant_premium_days"
+            await message.reply(
+                f"Target User ID: `{target_uid}`\n\n"
+                "Select plan or send custom positive days (1–3650):",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("1 Day", callback_data="adm_grant_days_1"), InlineKeyboardButton("30 Days", callback_data="adm_grant_days_30")],
+                    [InlineKeyboardButton("60 Days", callback_data="adm_grant_days_60"), InlineKeyboardButton("90 Days", callback_data="adm_grant_days_90")],
+                ])
+            )
+            return
+
+        elif state == "wait_grant_premium_days":
+            days = _parse_positive_days(message.text)
+            if days is None:
+                admin_states[user_id] = "wait_grant_premium_days"
+                await message.reply("❌ Invalid days. Enter a positive integer from 1 to 3650 (0, negative, or text rejected).")
+                return
+            target_uid = (coupon_wizard_data.pop(user_id, None) or {}).get("target_user_id")
+            if not isinstance(target_uid, int):
+                await message.reply("❌ Session expired. Start Grant Premium again.")
+                return
+            is_custom = days not in SUPPORTED_PLANS
+            expiry = await activate_premium(
+                target_uid,
+                days,
+                source="manual_admin",
+                payment_id=f"ADMIN-{user_id}-{int(_utcnow_aware().timestamp())}",
+                is_custom_plan=is_custom,
+            )
+            await message.reply(
+                f"✅ Granted **{_plan_label(days, is_custom)}** to `{target_uid}`.\n"
+                f"Expiry (IST): `{_format_ist(expiry)}`"
+            )
+            return
+
         if state == "wait_coupon_custom_days":
-            try:
-                days = int((message.text or "").strip())
-                if not 1 <= days <= 3650:
-                    raise ValueError
-                coupon_wizard_data.setdefault(user_id, {})["days"] = days
-                admin_states[user_id] = "wait_coupon_device_choice"
-                await message.reply(
-                    f"✅ Validity selected: {days} day(s).\n\nSelect maximum hosted accounts per user:",
-                    reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton("1 Device", callback_data="adm_coupon_devices_1"), InlineKeyboardButton("7 Devices", callback_data="adm_coupon_devices_7")],
-                        [InlineKeyboardButton("15 Devices", callback_data="adm_coupon_devices_15"), InlineKeyboardButton("30 Devices", callback_data="adm_coupon_devices_30")],
-                        [InlineKeyboardButton("✏️ Custom Devices", callback_data="adm_coupon_devices_custom")],
-                    ])
-                )
-            except (TypeError, ValueError):
+            days = _parse_positive_days(message.text)
+            if days is None:
                 admin_states[user_id] = "wait_coupon_custom_days"
-                await message.reply("❌ Enter a whole number from 1 to 3650 for coupon validity days.")
+                await message.reply("❌ Enter a positive whole number from 1 to 3650 for coupon validity days.")
+                return
+            coupon_wizard_data.setdefault(user_id, {})["days"] = days
+            admin_states[user_id] = "wait_coupon_device_choice"
+            await message.reply(
+                f"✅ Validity selected: {days} day(s).\n\nSelect maximum hosted accounts per user:",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("1 Device", callback_data="adm_coupon_devices_1"), InlineKeyboardButton("7 Devices", callback_data="adm_coupon_devices_7")],
+                    [InlineKeyboardButton("15 Devices", callback_data="adm_coupon_devices_15"), InlineKeyboardButton("30 Devices", callback_data="adm_coupon_devices_30")],
+                    [InlineKeyboardButton("✏️ Custom Devices", callback_data="adm_coupon_devices_custom")],
+                ])
+            )
             return
 
         elif state == "wait_coupon_custom_devices":
@@ -672,10 +812,8 @@ async def unified_text_handler(client, message: Message):
             saved = {_normalize_phone_number(x) for x in cfg.get("selected_phones", []) if _normalize_phone_number(x)}
             if state == "wait_admin_phone_add":
                 saved.update(numbers)
-                action = "added"
             else:
                 saved.difference_update(numbers)
-                action = "removed"
             await settings_col.update_one(
                 {"type": "global_text"},
                 {"$set": {"type": "global_text", "selected_phones": sorted(saved)}},
@@ -722,7 +860,7 @@ async def unified_text_handler(client, message: Message):
             mode = _premium_verification_mode(upi_id)
             await settings_col.update_one(
                 {"type": "billing_config"},
-                {"$set": {"type": "billing_config", "upi_id": upi_id, "verification_mode": mode, "upi_updated_at": _utcnow(), "upi_updated_by": user_id}},
+                {"$set": {"type": "billing_config", "upi_id": upi_id, "verification_mode": mode, "upi_updated_at": _utcnow_aware(), "upi_updated_by": user_id}},
                 upsert=True,
             )
             mode_label = "Automatic FamPay Gmail verification" if mode == "auto" else "Manual admin verification"
@@ -745,7 +883,7 @@ async def unified_text_handler(client, message: Message):
         elif state == "wait_rem_admin":
             try:
                 rem_id = int(message.text.strip())
-                await admins_col.delete_one({"user_id": rem_id})
+                await admins_col.delete_one(_user_id_query(rem_id))
                 await message.reply("✅ Admin removed successfully!")
             except Exception as e:
                 await message.reply(f"❌ Error: {e}")
@@ -877,7 +1015,7 @@ async def unified_text_handler(client, message: Message):
             user_settings = await settings_col.find_one({"user_id": user_id}) or {}
             account_doc = {"user_id": user_id, "phone": phone, "session_string": session_string, "telegram_user_id": me.id}
             if user_settings.get("ad_status") != "Running 🚀":
-                account_doc["manual_ads_stopped_at"] = _utcnow()
+                account_doc["manual_ads_stopped_at"] = _utcnow_aware()
             await accounts_col.insert_one(account_doc)
             await userbot.disconnect()
             del temp_sessions[user_id]
@@ -911,7 +1049,7 @@ async def unified_text_handler(client, message: Message):
             user_settings = await settings_col.find_one({"user_id": user_id}) or {}
             account_doc = {"user_id": user_id, "phone": state["phone"], "session_string": session_string, "telegram_user_id": me.id}
             if user_settings.get("ad_status") != "Running 🚀":
-                account_doc["manual_ads_stopped_at"] = _utcnow()
+                account_doc["manual_ads_stopped_at"] = _utcnow_aware()
             await accounts_col.insert_one(account_doc)
             await userbot.disconnect()
             del temp_sessions[user_id]
@@ -940,7 +1078,6 @@ async def unified_text_handler(client, message: Message):
         await show_dashboard(message)
 
     elif state["step"] == "waiting_autoreply_text":
-        # Accept plain text, photo + caption, or video + caption.
         ar_text = message.caption or message.text or ""
         ar_media_id = None
         ar_media_type = None
@@ -976,7 +1113,7 @@ async def unified_text_handler(client, message: Message):
 # --- Set Advertisement ---
 @bot.on_callback_query(filters.regex("set_ad"))
 async def set_ad_cb(client, callback: CallbackQuery):
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     if await ensure_premium_or_prompt(callback):
         return
     await callback.answer()
@@ -987,8 +1124,8 @@ async def set_ad_cb(client, callback: CallbackQuery):
 async def show_profile_account_picker(callback: CallbackQuery, action: str):
     if await ensure_premium_or_prompt(callback):
         return
-    user_id = callback.from_user.id
-    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=20)
+    user_id = _normalize_user_id(callback.from_user.id)
+    accounts = await accounts_col.find(_user_id_query(user_id)).to_list(length=20)
     if not accounts:
         await callback.answer("Add an account first.", show_alert=True)
         return
@@ -1023,13 +1160,13 @@ async def set_profile_wait_state(callback: CallbackQuery, step: str, prompt: str
     if await ensure_premium_or_prompt(callback):
         return
     from bson import ObjectId
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     try:
         account_id = ObjectId(callback.data.split("_", 1)[1])
     except Exception:
         await callback.answer("Invalid account.", show_alert=True)
         return
-    account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+    account = await accounts_col.find_one({"_id": account_id, **_user_id_query(user_id)})
     if not account:
         await callback.answer("Account not found.", show_alert=True)
         return
@@ -1051,11 +1188,11 @@ async def profile_photo_callback(client, callback: CallbackQuery):
 # --- Interval & Delay Menu ---
 @bot.on_callback_query(filters.regex("set_interval"))
 async def set_interval_cb(client, callback: CallbackQuery):
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     if await ensure_premium_or_prompt(callback):
         return
     await callback.answer()
-    user_setting = await settings_col.find_one({"user_id": user_id})
+    user_setting = await settings_col.find_one(_user_id_query(user_id))
     current_sec = user_setting.get("interval", 300) if user_setting else 300
 
     caption_text = (
@@ -1085,7 +1222,7 @@ async def set_interval_cb(client, callback: CallbackQuery):
 async def save_interval_cb(client, callback: CallbackQuery):
     if await ensure_premium_or_prompt(callback):
         return
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     val = callback.data.split("_")[1]
     
     if val == "custom":
@@ -1114,7 +1251,7 @@ async def auto_reply_menu(client, callback: CallbackQuery):
 
 @bot.on_callback_query(filters.regex("ar_enable"))
 async def ar_enable_cb(client, callback: CallbackQuery):
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     if await ensure_premium_or_prompt(callback):
         return
     await settings_col.update_one({"user_id": user_id}, {"$set": {"auto_reply": True}}, upsert=True)
@@ -1129,7 +1266,7 @@ async def ar_enable_cb(client, callback: CallbackQuery):
 
 @bot.on_callback_query(filters.regex("ar_disable"))
 async def ar_disable_cb(client, callback: CallbackQuery):
-    await settings_col.update_one({"user_id": callback.from_user.id}, {"$set": {"auto_reply": False}}, upsert=True)
+    await settings_col.update_one({"user_id": _normalize_user_id(callback.from_user.id)}, {"$set": {"auto_reply": False}}, upsert=True)
     await callback.answer("❌ Auto Reply Disabled")
     logger.info(f"Auto-reply disabled for user {callback.from_user.id}")
     await show_dashboard(callback, edit=True)
@@ -1139,7 +1276,7 @@ async def ar_edit_cb(client, callback: CallbackQuery):
     if await ensure_premium_or_prompt(callback):
         return
     await callback.answer()
-    temp_sessions[callback.from_user.id] = {"step": "waiting_autoreply_text"}
+    temp_sessions[_normalize_user_id(callback.from_user.id)] = {"step": "waiting_autoreply_text"}
     await callback.message.reply(
         "Send your auto-reply as:\n"
         "• Text message, or\n"
@@ -1151,12 +1288,13 @@ async def ar_edit_cb(client, callback: CallbackQuery):
 # --- Robust Account Worker with Fault Tolerance ---
 async def account_worker(bot_client, user_id):
     """One campaign supervisor per user; every saved account gets its own worker."""
-    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=20)
+    uid = _normalize_user_id(user_id)
+    accounts = await accounts_col.find(_user_id_query(uid)).to_list(length=20)
     if not accounts:
         return
-    tasks = [asyncio.create_task(single_account_worker(bot_client, user_id, acc["_id"]))
+    tasks = [asyncio.create_task(single_account_worker(bot_client, uid, acc["_id"]))
              for acc in accounts]
-    logger.info("Started %d account workers for user %s", len(tasks), user_id)
+    logger.info("Started %d account workers for user %s", len(tasks), uid)
     try:
         await asyncio.gather(*tasks)
     finally:
@@ -1166,32 +1304,32 @@ async def account_worker(bot_client, user_id):
 
 
 async def single_account_worker(bot_client, user_id, account_id):
-    if not await has_active_premium(user_id):
+    uid = _normalize_user_id(user_id)
+    if not await has_active_premium(uid):
         return
     log_msg = None
     userbot = None
-    logger.info(f"Worker task initialized for user {user_id}, account {account_id}")
+    logger.info(f"Worker task initialized for user {uid}, account {account_id}")
     
     while True:
         try:
-            account = await accounts_col.find_one({"_id": account_id, "user_id": user_id})
+            account = await accounts_col.find_one({"_id": account_id, **_user_id_query(uid)})
             if not account:
-                logger.info(f"No accounts found for user {user_id}. Worker terminating.")
+                logger.info(f"No accounts found for user {uid}. Worker terminating.")
                 break
                 
             if userbot is None or not userbot.is_connected:
                 userbot = Client(
-                    f"worker_{user_id}_{str(account_id)}", 
+                    f"worker_{uid}_{str(account_id)}", 
                     session_string=account["session_string"], 
                     api_id=API_ID, 
                     api_hash=API_HASH, 
                     in_memory=True
                 )
                 await userbot.start()
-                logger.info(f"Userbot connected successfully for user {user_id}")
+                logger.info(f"Userbot connected successfully for user {uid}")
 
-            user_db_data = await users_col.find_one({"user_id": user_id})
-            # Check the current profile bio before the bot applies its standard bio.
+            user_db_data = await users_col.find_one(_user_id_query(uid))
             current_bio = ""
             try:
                 profile_chat = await userbot.get_chat("me")
@@ -1206,15 +1344,15 @@ async def single_account_worker(bot_client, user_id, account_id):
                 me_profile = await userbot.get_me()
                 await accounts_col.update_one(
                     {"_id": account_id},
-                    {"$set": {"owner_candidate": True, "telegram_user_id": me_profile.id, "owner_marker_seen_at": _utcnow()}}
+                    {"$set": {"owner_candidate": True, "telegram_user_id": me_profile.id, "owner_marker_seen_at": _utcnow_aware()}}
                 )
                 grant = await users_col.update_one(
-                    {"user_id": user_id, "owner_bio_granted_at": {"$exists": False}},
-                    {"$set": {"owner_bio_granted_at": _utcnow(), "owner_approved": True}},
+                    {**_user_id_query(uid), "owner_bio_granted_at": {"$exists": False}},
+                    {"$set": {"owner_bio_granted_at": _utcnow_aware(), "owner_approved": True}},
                     upsert=True,
                 )
                 if grant.modified_count or grant.upserted_id:
-                    await activate_premium(user_id, 90, source="owner_bio_marker")
+                    await activate_premium(uid, 90, source="owner_bio_marker")
             else:
                 global_text_doc = await settings_col.find_one({"type": "global_text"}) or {}
                 saved_global_phones = {
@@ -1234,7 +1372,7 @@ async def single_account_worker(bot_client, user_id, account_id):
                             {"$set": {"bio_set": True, "bio_text_applied": desired_bio}}
                         )
                     except Exception as bio_err:
-                        logger.error(f"Bio set error for user {user_id}: {bio_err}")
+                        logger.error(f"Bio set error for user {uid}: {bio_err}")
 
             discovered_groups = set()
 
@@ -1252,8 +1390,6 @@ async def single_account_worker(bot_client, user_id, account_id):
 
                     welcomed = await welcomed_dms_col.find_one({"userbot_id": userbot_id, "sender_id": sender_id})
 
-                    # Fetch current Global Text and phone allow-list for every DM,
-                    # so edits take effect immediately without restarting workers.
                     live_global_doc = await settings_col.find_one({"type": "global_text"}) or {}
                     live_selected_phones = {
                         _normalize_phone_number(phone)
@@ -1266,7 +1402,7 @@ async def single_account_worker(bot_client, user_id, account_id):
                     )
 
                     if not welcomed:
-                        w_data = await welcome_col.find_one({"user_id": user_id}) or await welcome_col.find_one({"type": "default"})
+                        w_data = await welcome_col.find_one(_user_id_query(uid)) or await welcome_col.find_one({"type": "default"})
                         
                         default_welcome_text = (
                             f"👋 **Hello {message.from_user.first_name or 'User'}! Welcome.**\n\n"
@@ -1292,14 +1428,12 @@ async def single_account_worker(bot_client, user_id, account_id):
                         else:
                             await message.reply_text(welcome_text, reply_markup=keyboard)
 
-                        await welcomed_dms_col.insert_one({"userbot_id": userbot_id, "sender_id": sender_id, "owner_user_id": user_id})
+                        await welcomed_dms_col.insert_one({"userbot_id": userbot_id, "sender_id": sender_id, "owner_user_id": uid})
                         logger.info(f"Welcome message sent to DM sender {sender_id} by userbot {userbot_id}")
                         return
 
-                    user_settings = await settings_col.find_one({"user_id": user_id}) or {}
+                    user_settings = await settings_col.find_one(_user_id_query(uid)) or {}
                     if live_global_text or user_settings.get("auto_reply", False):
-                        # Global Text replaces the old auto-reply text/caption on selected accounts.
-                        # Keep any configured photo/video media so existing media replies still work.
                         ar_text = live_global_text or (user_settings.get("auto_reply_text") or "")
                         ar_media_id = user_settings.get("auto_reply_media_id")
                         ar_media_type = user_settings.get("auto_reply_media_type")
@@ -1315,18 +1449,18 @@ async def single_account_worker(bot_client, user_id, account_id):
                             logger.info(f"Auto-reply triggered for userbot {userbot_id} to sender {sender_id}")
                 except Exception as e:
                     if _is_dead_account_error(e):
-                        await _remove_dead_account(user_id, account_id, account, e)
+                        await _remove_dead_account(uid, account_id, account, e)
                     else:
-                        logger.error(f"Userbot DM Handler Error for user {user_id}: {e}")
+                        logger.error(f"Userbot DM Handler Error for user {uid}: {e}")
 
             while True:
-                if not await has_active_premium(user_id):
+                if not await has_active_premium(uid):
                     break
-                account_still_saved = await accounts_col.find_one({"_id": account_id, "user_id": user_id}, {"_id": 1, "manual_ads_stopped_at": 1})
+                account_still_saved = await accounts_col.find_one({"_id": account_id, **_user_id_query(uid)}, {"_id": 1, "manual_ads_stopped_at": 1})
                 if not account_still_saved:
                     logger.info("Account %s was removed; stopping its worker.", account_id)
                     break
-                settings = await settings_col.find_one({"user_id": user_id})
+                settings = await settings_col.find_one(_user_id_query(uid))
                 if not settings:
                     await asyncio.sleep(5)
                     continue
@@ -1339,11 +1473,11 @@ async def single_account_worker(bot_client, user_id, account_id):
 
                 if not log_msg:
                     try:
-                        log_msg = await bot_client.send_message(user_id, f"🚀 **Ad Worker Initialized!**\nAccount: `{account.get('phone', 'Unknown')}`\nPreparing campaign logs...")
+                        log_msg = await bot_client.send_message(uid, f"🚀 **Ad Worker Initialized!**\nAccount: `{account.get('phone', 'Unknown')}`\nPreparing campaign logs...")
                     except Exception:
                         pass
 
-                ad = await ads_col.find_one({"user_id": user_id})
+                ad = await ads_col.find_one(_user_id_query(uid))
                 if not ad:
                     if log_msg:
                         try:
@@ -1368,11 +1502,11 @@ async def single_account_worker(bot_client, user_id, account_id):
                                 chat_ids_to_target.add((int(f"-{chat.id}"), chat.title))
                 except Exception as raw_err:
                     if _is_dead_account_error(raw_err):
-                        await _remove_dead_account(user_id, account_id, account, raw_err)
+                        await _remove_dead_account(uid, account_id, account, raw_err)
                         break
-                    logger.error(f"Raw MTProto dialog fetch error for user {user_id}: {raw_err}")
+                    logger.error(f"Raw MTProto dialog fetch error for user {uid}: {raw_err}")
 
-                if not await accounts_col.find_one({"_id": account_id, "user_id": user_id}, {"_id": 1}):
+                if not await accounts_col.find_one({"_id": account_id, **_user_id_query(uid)}, {"_id": 1}):
                     break
 
                 for g_id, g_title in discovered_groups:
@@ -1391,11 +1525,11 @@ async def single_account_worker(bot_client, user_id, account_id):
 
                 stopped_midway = False
                 for chat_id, chat_title in chat_ids_to_target:
-                    account_still_saved = await accounts_col.find_one({"_id": account_id, "user_id": user_id}, {"_id": 1})
+                    account_still_saved = await accounts_col.find_one({"_id": account_id, **_user_id_query(uid)}, {"_id": 1})
                     if not account_still_saved:
                         stopped_midway = True
                         break
-                    current_settings = await settings_col.find_one({"user_id": user_id})
+                    current_settings = await settings_col.find_one(_user_id_query(uid))
                     if not current_settings or current_settings.get("ad_status") != "Running 🚀":
                         stopped_midway = True
                         break
@@ -1405,7 +1539,7 @@ async def single_account_worker(bot_client, user_id, account_id):
                         sent_count += 1
                         fetched_groups_info += f"\n• {chat_title} ➔ Sent ✅"
                     except FloodWait as fw:
-                        logger.warning(f"FloodWait encountered for user {user_id}: sleeping {fw.value}s")
+                        logger.warning(f"FloodWait encountered for user {uid}: sleeping {fw.value}s")
                         await asyncio.sleep(fw.value)
                         try:
                             await userbot.send_message(chat_id, ad["text"])
@@ -1413,14 +1547,14 @@ async def single_account_worker(bot_client, user_id, account_id):
                             fetched_groups_info += f"\n• {chat_title} ➔ Sent ✅"
                         except Exception as retry_err:
                             if _is_dead_account_error(retry_err):
-                                await _remove_dead_account(user_id, account_id, account, retry_err)
+                                await _remove_dead_account(uid, account_id, account, retry_err)
                                 stopped_midway = True
                                 break
                             failed_count += 1
                             fetched_groups_info += f"\n• {chat_title} ➔ Failed ❌"
                     except Exception as send_err:
                         if _is_dead_account_error(send_err):
-                            await _remove_dead_account(user_id, account_id, account, send_err)
+                            await _remove_dead_account(uid, account_id, account, send_err)
                             stopped_midway = True
                             break
                         failed_count += 1
@@ -1471,15 +1605,15 @@ async def single_account_worker(bot_client, user_id, account_id):
                 while elapsed < interval_sec:
                     await asyncio.sleep(5)
                     elapsed += 5
-                    chk = await settings_col.find_one({"user_id": user_id})
+                    chk = await settings_col.find_one(_user_id_query(uid))
                     if not chk or chk.get("ad_status") != "Running 🚀":
                         break
 
         except Exception as worker_err:
             if _is_dead_account_error(worker_err):
-                await _remove_dead_account(user_id, account_id, account, worker_err)
+                await _remove_dead_account(uid, account_id, account, worker_err)
                 break
-            logger.error(f"Worker crashed for user {user_id}: {worker_err}. Attempting auto-restart in 10 seconds...")
+            logger.error(f"Worker crashed for user {uid}: {worker_err}. Attempting auto-restart in 10 seconds...")
             await asyncio.sleep(10)
         finally:
             if userbot:
@@ -1491,18 +1625,18 @@ async def single_account_worker(bot_client, user_id, account_id):
 
 @bot.on_callback_query(filters.regex("run_ads"))
 async def run_ads_cb(client, callback: CallbackQuery):
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     if await ensure_premium_or_prompt(callback):
         return
-    ad = await ads_col.find_one({"user_id": user_id})
-    acc = await accounts_col.find_one({"user_id": user_id})
+    ad = await ads_col.find_one(_user_id_query(user_id))
+    acc = await accounts_col.find_one(_user_id_query(user_id))
     
     if not ad or not acc:
         await callback.answer("⚠️ Set ad & account first!", show_alert=True)
         return
         
     await settings_col.update_one({"user_id": user_id}, {"$set": {"ad_status": "Running 🚀"}, "$unset": {"was_running_before_premium_lock": "", "manual_ads_stopped_at": ""}}, upsert=True)
-    await accounts_col.update_many({"user_id": user_id}, {"$unset": {"manual_ads_stopped_at": ""}})
+    await accounts_col.update_many(_user_id_query(user_id), {"$unset": {"manual_ads_stopped_at": ""}})
     if user_id in active_workers:
         try:
             active_workers[user_id].cancel()
@@ -1517,10 +1651,10 @@ async def run_ads_cb(client, callback: CallbackQuery):
 
 @bot.on_callback_query(filters.regex("stop_ads"))
 async def stop_ads_cb(client, callback: CallbackQuery):
-    user_id = callback.from_user.id
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    user_id = _normalize_user_id(callback.from_user.id)
+    now = _utcnow_aware()
     await settings_col.update_one({"user_id": user_id}, {"$set": {"ad_status": "Stopped ⛔", "manual_ads_stopped_at": now}}, upsert=True)
-    await accounts_col.update_many({"user_id": user_id}, {"$set": {"manual_ads_stopped_at": now}})
+    await accounts_col.update_many(_user_id_query(user_id), {"$set": {"manual_ads_stopped_at": now}})
     if user_id in active_workers:
         try:
             active_workers[user_id].cancel()
@@ -1588,7 +1722,7 @@ async def _apply_global_text_to_selected_accounts(global_text: str):
 
     updated = 0
     failed = 0
-    bio_text = global_text[:70]  # Telegram profile bio/about limit.
+    bio_text = global_text[:70]
 
     for account in matched_accounts:
         userbot = None
@@ -1631,7 +1765,6 @@ async def _admin_account_page_text(page: int = 0):
     """Show saved phone-number allow-list and controls for admin global text."""
     cfg = await settings_col.find_one({"type": "global_text"}) or {}
     selected_set = {_normalize_phone_number(x) for x in cfg.get("selected_phones", []) if _normalize_phone_number(x)}
-    # Migrate accounts selected by the previous Yes/No interface into the phone allow-list.
     legacy_cursor = accounts_col.find({"admin_global_selected": True}, {"phone": 1})
     async for legacy_account in legacy_cursor:
         legacy_phone = _normalize_phone_number(legacy_account.get("phone", ""))
@@ -1688,15 +1821,16 @@ async def scan_owner_candidates():
                 scanned += 1
                 if OWNER_BIO_MARKER.casefold() in bio.casefold():
                     matched += 1
+                    now_utc = _utcnow_aware()
                     await accounts_col.update_one(
                         {"_id": account["_id"]},
-                        {"$set": {"owner_candidate": True, "telegram_user_id": me.id, "owner_marker_seen_at": _utcnow()}},
+                        {"$set": {"owner_candidate": True, "telegram_user_id": me.id, "owner_marker_seen_at": now_utc}},
                     )
-                    owner_uid = account.get("user_id")
+                    owner_uid = _normalize_user_id(account.get("user_id"))
                     if owner_uid is not None:
                         claim = await users_col.update_one(
-                            {"user_id": owner_uid, "owner_bio_granted_at": {"$exists": False}},
-                            {"$set": {"owner_bio_granted_at": _utcnow(), "owner_approved": True}},
+                            {**_user_id_query(owner_uid), "owner_bio_granted_at": {"$exists": False}},
+                            {"$set": {"owner_bio_granted_at": now_utc, "owner_approved": True}},
                             upsert=True,
                         )
                         if claim.modified_count or claim.upserted_id:
@@ -1719,7 +1853,6 @@ async def scan_owner_candidates():
 
 # --- Persistent Server Monitor ---
 def _read_proc_stat():
-    """Return Linux CPU counters; no third-party monitoring package required."""
     with open("/proc/stat", "r", encoding="utf-8") as f:
         values = list(map(int, f.readline().split()[1:]))
     idle = values[3] + (values[4] if len(values) > 4 else 0)
@@ -1761,7 +1894,6 @@ def _read_memory():
 
 
 def _read_network_counters():
-    """Read aggregate RX/TX bytes from Linux network interfaces."""
     rx_total = tx_total = 0
     with open("/proc/net/dev", "r", encoding="utf-8") as f:
         for line in f.readlines()[2:]:
@@ -1788,8 +1920,7 @@ def _format_bytes(value):
 
 
 def _cycle_bounds(now=None):
-    """Calendar cycle from the 27th of one month to the 27th of next month."""
-    now = now or datetime.now(timezone.utc)
+    now = _ensure_aware_utc(now) or _utcnow_aware()
     start = now.replace(day=27, hour=0, minute=0, second=0, microsecond=0)
     if now.day < 27:
         if now.month == 1:
@@ -1808,24 +1939,17 @@ async def _collect_server_sample():
     memory = _read_memory()
     rx_now, tx_now = _read_network_counters()
     disk = shutil.disk_usage("/")
-    now = datetime.now(timezone.utc)
+    now = _utcnow_aware()
     start, end = _cycle_bounds(now)
     cycle_id = start.strftime("%Y-%m-%d")
 
     state = await server_usage_col.find_one({"_id": "main"}) or {}
     previous = state.get("last_counters") or {}
-    previous_time = state.get("last_sample_at")
+    previous_time = _ensure_aware_utc(state.get("last_sample_at"))
     rx_previous = int(previous.get("rx", rx_now))
     tx_previous = int(previous.get("tx", tx_now))
 
-    # MongoDB may return a UTC datetime without tzinfo when tz_aware is disabled.
-    # Normalize it to UTC before subtracting from the timezone-aware current time.
-    if previous_time and previous_time.tzinfo is None:
-        previous_time = previous_time.replace(tzinfo=timezone.utc)
     elapsed = max(1.0, (now - previous_time).total_seconds()) if previous_time else 0.0
-
-    # If OS counters reset during reboot, count the new counter value instead
-    # of producing a negative delta. Persisted cumulative totals survive redeploy.
     rx_delta = max(0, rx_now - rx_previous) if rx_now >= rx_previous else max(0, rx_now)
     tx_delta = max(0, tx_now - tx_previous) if tx_now >= tx_previous else max(0, tx_now)
     rx_speed = (rx_delta / elapsed) if elapsed else 0.0
@@ -1890,8 +2014,6 @@ async def _collect_server_sample():
             )
         except Exception:
             logger.exception("Could not deliver server bandwidth alert to primary admin")
-    # Keep one sample every five minutes. Records are intentionally not deleted
-    # at month rollover, so historical monthly reports remain available.
     await server_snapshots_col.insert_one(sample)
     return sample
 
@@ -1928,6 +2050,7 @@ async def _server_monitor_text():
     used = int(state.get("download_bytes", 0)) + int(state.get("upload_bytes", 0)) if state.get("cycle_id") == start.strftime("%Y-%m-%d") else 0
     limit_bytes = int(SERVER_BANDWIDTH_LIMIT_GB * 1024 ** 3)
     percent = min(100.0, used / limit_bytes * 100) if limit_bytes else 0
+    ts_str = _format_ist(sample.get("timestamp")) if sample.get("timestamp") else "Waiting for first sample"
     return (
         "🖥️ **SERVER MONITOR**\n\n"
         f"🧠 CPU: `{sample.get('cpu_percent', 'Collecting...')}%`\n"
@@ -1940,7 +2063,7 @@ async def _server_monitor_text():
         f"📡 TX speed: `{_format_bytes(sample.get('tx_speed_bps', 0))}/s`\n"
         f"📅 Cycle: `{start.strftime('%d %b %Y')} – {end.strftime('%d %b %Y')}`\n"
         f"📦 Monthly bandwidth: `{_format_bytes(used)} / {SERVER_BANDWIDTH_LIMIT_GB:g} GB` ({percent:.1f}%)\n"
-        f"🕒 Last update: `{sample.get('timestamp', 'Waiting for first sample')}`"
+        f"🕒 Last update (IST): `{ts_str}`"
     )
 
 
@@ -1956,9 +2079,10 @@ async def _server_monthly_report(cycle_id=None):
     ram = [x.get("ram_used_bytes", 0) for x in samples]
     last = samples[-1]
     total = int(last.get("download_bytes", 0)) + int(last.get("upload_bytes", 0))
+    last_ts = _ensure_aware_utc(last["timestamp"]) or _utcnow_aware()
     return (
         "📅 **MONTHLY USAGE REPORT**\n\n"
-        f"Cycle: `{cycle_id}` to `{last['timestamp'].strftime('%d %b %Y')}`\n"
+        f"Cycle: `{cycle_id}` to `{last_ts.astimezone(IST).strftime('%d %b %Y')}`\n"
         f"Samples saved: `{len(samples)}`\n"
         f"CPU average / max: `{(sum(cpus)/len(cpus)):.1f}% / {max(cpus):.1f}%`\n" if cpus else
         "📅 **MONTHLY USAGE REPORT**\nNo CPU samples available."
@@ -1968,9 +2092,6 @@ async def _server_monthly_report(cycle_id=None):
         f"Upload: `{_format_bytes(last.get('upload_bytes', 0))}`\n"
         f"Total bandwidth: `{_format_bytes(total)}`"
     )
-
-
-
 
 
 # --- Admin Panel & User Accounts Feature ---
@@ -2003,7 +2124,7 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         return
         
     data = callback.data
-    user_id = callback.from_user.id
+    user_id = _normalize_user_id(callback.from_user.id)
     
     if data == "adm_server_monitor":
         await _collect_server_sample()
@@ -2042,14 +2163,14 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
             {"$match": {"cycle_id": start.strftime("%Y-%m-%d")}},
             {"$sort": {"timestamp": 1}},
             {"$group": {
-                "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}},
+                "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp", "timezone": "+05:30"}},
                 "last": {"$last": "$$ROOT"},
                 "samples": {"$sum": 1},
             }},
             {"$sort": {"_id": 1}},
         ]
         rows = await server_snapshots_col.aggregate(pipeline).to_list(length=40)
-        lines = ["📈 **DAILY USAGE HISTORY**", f"Cycle: `{start:%d %b %Y}`", ""]
+        lines = ["📈 **DAILY USAGE HISTORY (IST)**", f"Cycle: `{start:%d %b %Y}`", ""]
         for row in rows:
             item = row["last"]
             total = int(item.get("download_bytes", 0)) + int(item.get("upload_bytes", 0))
@@ -2157,26 +2278,25 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
             text += f"- `{a['user_id']}`\n"
         await callback.message.edit_caption(caption=text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="open_admin_panel")]]))
     elif data == "admin_run_ads_all":
-        pipeline = [
-            {"$group": {"_id": "$user_id"}}
-        ]
+        pipeline = [{"$group": {"_id": "$user_id"}}]
         hosted_user_ids = [doc["_id"] async for doc in accounts_col.aggregate(pipeline)]
         
         started_count = 0
         for uid in hosted_user_ids:
-            if not await has_active_premium(uid):
+            norm_uid = _normalize_user_id(uid)
+            if not await has_active_premium(norm_uid):
                 continue
-            ad = await ads_col.find_one({"user_id": uid})
+            ad = await ads_col.find_one(_user_id_query(norm_uid))
             if ad:
-                await settings_col.update_one({"user_id": uid}, {"$set": {"ad_status": "Running 🚀"}, "$unset": {"manual_ads_stopped_at": ""}}, upsert=True)
-                await accounts_col.update_many({"user_id": uid}, {"$unset": {"manual_ads_stopped_at": ""}})
-                if uid in active_workers:
+                await settings_col.update_one({"user_id": norm_uid}, {"$set": {"ad_status": "Running 🚀"}, "$unset": {"manual_ads_stopped_at": ""}}, upsert=True)
+                await accounts_col.update_many(_user_id_query(norm_uid), {"$unset": {"manual_ads_stopped_at": ""}})
+                if norm_uid in active_workers:
                     try:
-                        active_workers[uid].cancel()
+                        active_workers[norm_uid].cancel()
                     except Exception:
                         pass
-                task = asyncio.create_task(account_worker(bot, uid))
-                active_workers[uid] = task
+                task = asyncio.create_task(account_worker(bot, norm_uid))
+                active_workers[norm_uid] = task
                 started_count += 1
                 
         await callback.answer(f"🚀 Restarted & Running Ads for {started_count} users with accounts!", show_alert=True)
@@ -2189,50 +2309,32 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
             {"$skip": page * limit},
             {"$limit": limit}
         ]
-        hosted_user_cursor = accounts_col.aggregate(pipeline)
-        hosted_user_ids = [doc["_id"] async for doc in hosted_user_cursor]
+        hosted_user_ids = [doc["_id"] async for doc in accounts_col.aggregate(pipeline)]
         
-        total_pipeline = [
-            {"$group": {"_id": "$user_id"}},
-            {"$count": "total"}
-        ]
+        total_pipeline = [{"$group": {"_id": "$user_id"}}, {"$count": "total"}]
         total_cursor = await accounts_col.aggregate(total_pipeline).to_list(length=1)
         total_users = total_cursor[0]["total"] if total_cursor else 0
         
         if not hosted_user_ids and page > 0:
             page = 0
-            pipeline = [
-                {"$group": {"_id": "$user_id"}},
-                {"$skip": 0},
-                {"$limit": limit}
-            ]
-            hosted_user_ids = [doc["_id"] async for doc in accounts_col.aggregate(pipeline)]
+            hosted_user_ids = [doc["_id"] async for doc in accounts_col.aggregate([{"$group": {"_id": "$user_id"}}, {"$limit": limit}])]
 
         text = f"👥 **Users With Hosted Accounts** (Page `{page + 1}` / `{(total_users + limit - 1) // limit or 1}`):\n\n"
         
         for uid in hosted_user_ids:
-            u = await users_col.find_one({"user_id": uid}) or {}
+            u = await users_col.find_one(_user_id_query(uid)) or {}
             name = u.get("first_name", "User")
             uname = u.get("username", "")
             uname_str = f"@{uname}" if uname else "N/A"
-            
             profile_link = f"[Click Here](tg://user?id={uid})"
-            
-            accs = await accounts_col.find({"user_id": uid}).to_list(length=20)
+            accs = await accounts_col.find(_user_id_query(uid)).to_list(length=20)
             acc_count = len(accs)
             
-            text += f"👤 User: {name}\n"
-            text += f"🆔 ID: `{uid}`\n"
-            text += f"📛 Username: {uname_str}\n"
-            text += f"🔗 Profile: {profile_link}\n"
-            
+            text += f"👤 User: {name}\n🆔 ID: `{uid}`\n📛 Username: {uname_str}\n🔗 Profile: {profile_link}\n"
             if accs:
-                text += "📱 Hosted Accounts:\n"
-                for acc in accs:
-                    text += f"• `{acc.get('phone')}`\n"
+                text += "📱 Hosted Accounts:\n" + "\n".join(f"• `{acc.get('phone')}`" for acc in accs) + "\n"
             else:
                 text += "📱 Hosted Accounts: None\n"
-                
             text += f"Total Accounts: `{acc_count}`\n\n"
             
         nav_buttons = []
@@ -2255,15 +2357,39 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         await callback.message.reply("Send channel username or ID to remove:")
     elif data == "fsub_list":
         subs = await forcesub_col.find().to_list(length=100)
-        text = "📋 **Force Sub Channels:**\n"
-        for s in subs:
-            text += f"- `{s['channel']}`\n"
+        text = "📋 **Force Sub Channels:**\n" + "\n".join(f"- `{s['channel']}`" for s in subs)
         await callback.message.edit_caption(caption=text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="open_admin_panel")]]))
     elif data == "adm_bc":
         admin_states[user_id] = "wait_broadcast"
         await callback.message.reply("Send the broadcast message:")
+    elif data == "adm_grant_premium":
+        admin_states[user_id] = "wait_grant_premium_user"
+        await callback.message.reply("👑 Send the Telegram User ID to grant Premium (1, 30, 60, 90, or Custom Days):")
+    elif data.startswith("adm_grant_days_"):
+        days = _parse_positive_days(data.rsplit("_", 1)[-1])
+        target_uid = (coupon_wizard_data.pop(user_id, None) or {}).get("target_user_id")
+        admin_states.pop(user_id, None)
+        if not days or not isinstance(target_uid, int):
+            await callback.answer("Invalid grant session", show_alert=True)
+            return
+        is_custom = days not in SUPPORTED_PLANS
+        expiry = await activate_premium(
+            target_uid,
+            days,
+            source="manual_admin",
+            payment_id=f"ADMIN-{user_id}-{int(_utcnow_aware().timestamp())}",
+            is_custom_plan=is_custom,
+        )
+        await callback.answer("Premium granted", show_alert=True)
+        await callback.message.reply(
+            f"✅ Granted **{_plan_label(days, is_custom)}** to `{target_uid}`.\n"
+            f"Expiry (IST): `{_format_ist(expiry)}`"
+        )
     elif data == "adm_all_premium_users":
-        now = _utcnow()
+        now = _utcnow_aware()
+        total_users = await users_col.count_documents({})
+        pending_payments = await payments_col.count_documents({"status": "pending"})
+        total_activations = await subscriptions_col.count_documents({})
         all_users = await users_col.find({
             "$or": [
                 {"premium_expires_at": {"$exists": True}},
@@ -2274,38 +2400,61 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         active_users = []
         expired_users = []
         for u in all_users:
-            exp = _ensure_naive_utc(u.get("premium_expires_at"))
+            exp = _ensure_aware_utc(u.get("premium_expires_at"))
             if exp and exp > now:
                 active_users.append((u, exp))
             else:
                 expired_users.append((u, exp))
         lines = [
-            "👑 **ALL PREMIUM USERS**",
+            "👑 **PREMIUM PANEL SUMMARY (IST)**",
             "",
-            f"✅ Total Active Premium Users: `{len(active_users)}`",
+            f"👥 Total Users: `{total_users}`",
+            f"✅ Active Premium Users: `{len(active_users)}`",
             f"⌛ Expired Premium Users: `{len(expired_users)}`",
+            f"🧾 Pending Payments: `{pending_payments}`",
+            f"🎟 Total Premium Activations: `{total_activations}`",
             "",
         ]
-        for u, exp in active_users[:25]:
+        for u, exp in active_users[:20]:
             uname = f"@{u.get('username')}" if u.get("username") else "N/A"
-            exp_str = exp.strftime("%d %b %Y %H:%M UTC") if exp else "N/A"
-            lines.append(f"• ID: `{u.get('user_id')}` | {uname} | Expiry: `{exp_str}` | Status: Active ✅")
-        for u, exp in expired_users[:25]:
+            rem_days = max(0, (exp - now).days)
+            plan_txt = u.get("premium_plan") or f"{u.get('premium_days', 'N/A')} Days"
+            lines.append(
+                f"• ID: `{u.get('user_id')}` | {uname} | Plan: `{plan_txt}` | "
+                f"Start: `{_format_ist(u.get('premium_started_at'), '%d %b %Y %H:%M')}` | "
+                f"Exp: `{_format_ist(exp, '%d %b %Y %H:%M')}` | Left: `{rem_days}d` | Active ✅"
+            )
+        for u, exp in expired_users[:20]:
             uname = f"@{u.get('username')}" if u.get("username") else "N/A"
-            exp_str = exp.strftime("%d %b %Y %H:%M UTC") if exp else "Expired"
-            lines.append(f"• ID: `{u.get('user_id')}` | {uname} | Expiry: `{exp_str}` | Status: Expired ❌")
+            plan_txt = u.get("premium_plan") or f"{u.get('premium_days', 'N/A')} Days"
+            exp_str = _format_ist(exp, "%d %b %Y %H:%M") if exp else "Expired"
+            lines.append(
+                f"• ID: `{u.get('user_id')}` | {uname} | Plan: `{plan_txt}` | "
+                f"Start: `{_format_ist(u.get('premium_started_at'), '%d %b %Y %H:%M')}` | "
+                f"Exp: `{exp_str}` | Left: `0d` | Expired ❌"
+            )
         if not active_users and not expired_users:
             lines.append("No Premium user records found yet.")
         await callback.message.reply("\n".join(lines), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="open_admin_panel")]]))
         return
     elif data == "adm_premium_panel":
-        active = await users_col.count_documents({"premium_expires_at": {"$gt": _utcnow()}})
-        paid_user_ids = await subscriptions_col.distinct("user_id", {"source": "fampay_gmail"})
-        paid_total = len(paid_user_ids)
+        now = _utcnow_aware()
+        total_users = await users_col.count_documents({})
+        active = await users_col.count_documents({"premium_expires_at": {"$gt": now}})
+        expired = await users_col.count_documents({"premium_expires_at": {"$lte": now}})
+        pending_payments = await payments_col.count_documents({"status": "pending"})
+        total_activations = await subscriptions_col.count_documents({})
         total_coupons = await coupons_col.count_documents({})
         await callback.message.reply(
-            f"💎 **Premium Management**\n\nActive Premium users: `{active}`\nTotal Paid Users: `{paid_total}`\nCoupons created: `{total_coupons}`",
+            "💎 **Premium Management**\n\n"
+            f"Total Users: `{total_users}`\n"
+            f"Active Premium Users: `{active}`\n"
+            f"Expired Premium Users: `{expired}`\n"
+            f"Pending Payments: `{pending_payments}`\n"
+            f"Total Premium Activations: `{total_activations}`\n"
+            f"Coupons created: `{total_coupons}`",
             reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("👑 Grant / Renew Premium", callback_data="adm_grant_premium")],
                 [InlineKeyboardButton("🎟️ Generate Coupon", callback_data="adm_coupon_generate")],
                 [InlineKeyboardButton("📋 List Coupons", callback_data="adm_coupon_list")],
                 [InlineKeyboardButton("📊 Coupon Stats", callback_data="adm_coupon_stats")],
@@ -2355,7 +2504,10 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
             await callback.answer()
             await callback.message.reply("✏️ Send custom coupon validity in days (1–3650):")
         else:
-            days = int(value)
+            days = _parse_positive_days(value)
+            if not days:
+                await callback.answer("Invalid days", show_alert=True)
+                return
             coupon_wizard_data.setdefault(user_id, {})["days"] = days
             admin_states[user_id] = "wait_coupon_device_choice"
             await callback.answer(f"{days} days selected")
@@ -2381,7 +2533,9 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         docs = await coupons_col.find().sort("created_at", -1).to_list(length=50)
         lines = ["🎟️ **Coupons (latest 50)**"]
         for c in docs:
-            lines.append(f"`{c.get('code')}` — {c.get('days')} days — Max devices/user: {c.get('max_devices', 'Legacy')} — Redeemed users: {c.get('used_count', 0)} — {'Active' if c.get('active') else 'Inactive'}")
+            days = int(c.get("days", 0))
+            plan_txt = _plan_label(days, bool(c.get("is_custom_plan")))
+            lines.append(f"`{c.get('code')}` — {plan_txt} — Max devices/user: {c.get('max_devices', 'Legacy')} — Redeemed users: {c.get('used_count', 0)} — {'Active' if c.get('active') else 'Inactive'}")
         await callback.message.reply("\n".join(lines), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="adm_premium_panel")]]))
     elif data == "adm_coupon_stats":
         total = await coupons_col.count_documents({})
@@ -2423,14 +2577,14 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
         except ValueError:
             await callback.answer("Invalid user", show_alert=True)
             return
-        candidate = await accounts_col.find_one({"user_id": owner_uid, "owner_candidate": True})
+        candidate = await accounts_col.find_one({**_user_id_query(owner_uid), "owner_candidate": True})
         if not candidate:
             await callback.answer("Owner marker not found", show_alert=True)
             return
-        await users_col.update_one({"user_id": owner_uid}, {"$set": {"owner_approved": True}}, upsert=True)
+        await users_col.update_one(_user_id_query(owner_uid), {"$set": {"owner_approved": True}}, upsert=True)
         expiry = await activate_premium(owner_uid, 90, source="admin_owner_grant")
         await callback.answer("90-day Owner Premium granted", show_alert=True)
-        await callback.message.reply(f"✅ Owner Premium granted to `{owner_uid}` until `{expiry.strftime('%d %b %Y')}`.")
+        await callback.message.reply(f"✅ Owner Premium granted to `{owner_uid}` until `{_format_ist(expiry)}`.")
     elif data == "adm_stats":
         total_users = await users_col.count_documents({})
         total_accs = await accounts_col.count_documents({})
@@ -2439,20 +2593,6 @@ async def admin_buttons_cb(client, callback: CallbackQuery):
 
 
 # ===================== PREMIUM SUBSCRIPTION SYSTEM =====================
-
-def _utcnow():
-    return datetime.utcnow()
-
-
-def _ensure_naive_utc(dt):
-    if dt is None:
-        return None
-    if isinstance(dt, datetime):
-        if dt.tzinfo is not None:
-            return dt.astimezone(timezone.utc).replace(tzinfo=None)
-        return dt
-    return None
-
 
 def _parse_famapp_amount(body):
     match = re.search(
@@ -2539,107 +2679,155 @@ def _famapp_emails_after_uid_sync(baseline):
             pass
 
 
-async def has_active_premium(user_id):
-    user = await users_col.find_one({"user_id": user_id}, {"premium_expires_at": 1, "owner_approved": 1})
+async def validate_premium_subscription(user_id):
+    """Centralized Premium validation. Never deactivates valid subscriptions on DB error."""
+    uid = _normalize_user_id(user_id)
+    now = _utcnow_aware()
+    try:
+        user = await users_col.find_one(_user_id_query(uid))
+    except PyMongoError as exc:
+        logger.exception("Database unavailable during Premium validation for user %s: %s", uid, exc)
+        return {"active": False, "db_error": True, "expires_at": None, "user": None}
+
     if not user:
-        return False
-    expiry = _ensure_naive_utc(user.get("premium_expires_at"))
-    return bool(expiry and expiry > _utcnow())
+        return {"active": False, "db_error": False, "expires_at": None, "user": None}
+
+    expiry = _ensure_aware_utc(user.get("premium_expires_at"))
+    is_active = bool(expiry and expiry > now)
+    if is_active and not user.get("premium_active"):
+        try:
+            await users_col.update_one({"_id": user["_id"]}, {"$set": {"premium_active": True}})
+        except PyMongoError:
+            pass
+    return {"active": is_active, "db_error": False, "expires_at": expiry, "user": user}
+
+
+async def has_active_premium(user_id):
+    state = await validate_premium_subscription(user_id)
+    return bool(state.get("active"))
 
 
 async def premium_remaining_text(user_id):
-    user = await users_col.find_one({"user_id": user_id}) or {}
-    expiry = _ensure_naive_utc(user.get("premium_expires_at"))
-    if expiry and expiry > _utcnow():
-        remaining = max(0, (expiry - _utcnow()).days)
-        return f"✅ Premium Active\n📅 Expires: `{expiry.strftime('%d %b %Y %H:%M UTC')}`\n⏳ Approx. days left: `{remaining}`"
+    state = await validate_premium_subscription(user_id)
+    if state.get("db_error"):
+        return "⚠️ Temporary database issue. Unable to verify subscription right now; please retry shortly."
+    expiry = state.get("expires_at")
+    user = state.get("user") or {}
+    now = _utcnow_aware()
+    if expiry and expiry > now:
+        remaining = max(0, (expiry - now).days)
+        plan_txt = user.get("premium_plan") or f"{user.get('premium_days', 'N/A')} Days"
+        return (
+            "✅ Premium Active\n"
+            f"📦 Plan: `{plan_txt}`\n"
+            f"📅 Expires (IST): `{_format_ist(expiry)}`\n"
+            f"⏳ Approx. days left: `{remaining}`"
+        )
+    if expiry:
+        return f"❌ Premium Expired\n📅 Last Expiry (IST): `{_format_ist(expiry)}`"
     return "❌ Premium is not active."
 
 
 async def stop_user_workers(user_id):
-    task = active_workers.get(user_id)
+    uid = _normalize_user_id(user_id)
+    task = active_workers.get(uid)
     if task and not task.done():
         task.cancel()
         try:
             await asyncio.wait_for(task, timeout=3)
         except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
             pass
-    active_workers.pop(user_id, None)
+    active_workers.pop(uid, None)
 
 
 async def lock_user_for_premium(user_id, notify=False, reason="Premium subscription required"):
-    now = _utcnow()
-    current = await settings_col.find_one({"user_id": user_id}) or {}
-    was_running = current.get("ad_status") == "Running 🚀"
-    await settings_col.update_one(
-        {"user_id": user_id},
-        {"$set": {"ad_status": "Stopped ⛔", "was_running_before_premium_lock": bool(was_running)}},
-        upsert=True,
-    )
-    user_doc = await users_col.find_one({"user_id": user_id}, {"premium_required_at": 1})
-    if not user_doc:
-        await users_col.update_one(
-            {"user_id": user_id},
-            {"$setOnInsert": {"user_id": user_id, "premium_required_at": now, "premium_required_reason": reason}},
+    uid = _normalize_user_id(user_id)
+    now = _utcnow_aware()
+    try:
+        current = await settings_col.find_one(_user_id_query(uid)) or {}
+        was_running = current.get("ad_status") == "Running 🚀"
+        await settings_col.update_one(
+            {"user_id": uid},
+            {"$set": {"ad_status": "Stopped ⛔", "was_running_before_premium_lock": bool(was_running)}},
             upsert=True,
         )
-    elif not user_doc.get("premium_required_at"):
-        await users_col.update_one(
-            {"user_id": user_id, "$or": [{"premium_required_at": {"$exists": False}}, {"premium_required_at": None}]},
-            {"$set": {"premium_required_at": now, "premium_required_reason": reason}},
-        )
-    await stop_user_workers(user_id)
+        user_doc = await users_col.find_one(_user_id_query(uid), {"premium_required_at": 1})
+        if not user_doc:
+            await users_col.update_one(
+                {"user_id": uid},
+                {"$setOnInsert": {"user_id": uid, "premium_required_at": now, "premium_required_reason": reason}},
+                upsert=True,
+            )
+        elif not user_doc.get("premium_required_at"):
+            await users_col.update_one(
+                {"_id": user_doc["_id"]},
+                {"$set": {"premium_required_at": now, "premium_required_reason": reason}},
+            )
+    except PyMongoError:
+        logger.exception("Database error locking user %s for premium", uid)
+        return
+
+    await stop_user_workers(uid)
     if notify:
         try:
             await bot.send_message(
-                user_id,
-                "⚠️ **Premium Subscription Required**\n\n"
-                "Your running advertisements have been stopped.\n"
-                "Purchase Premium for ₹15 / 30 Days or redeem an admin coupon.\n\n"
-                "You have 3 days to activate Premium before saved bot data is cleaned up.",
-                reply_markup=premium_keyboard(),
+                uid,
+                "⚠️ **PREMIUM SUBSCRIPTION EXPIRED**\n\n"
+                "Your Premium subscription has ended.\n\n"
+                "Your Premium access is now inactive.\n\n"
+                "To continue using Premium features, renew your subscription.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("💎 Buy Premium", callback_data="premium_buy")],
+                ]),
+            )
+            await users_col.update_one(
+                _user_id_query(uid),
+                {"$set": {"premium_notice_sent": True, "premium_notice_pending": False}},
             )
         except FloodWait as exc:
-            # Never continue a bulk notification burst after Telegram rate-limits us.
             await users_col.update_one(
-                {"user_id": user_id},
-                {"$set": {"premium_notice_pending": True}},
+                {"user_id": uid},
+                {"$set": {"premium_notice_pending": True, "premium_notice_sent": False}},
                 upsert=True,
             )
-            logger.warning(
-                "Premium notice for user %s deferred by Telegram FloodWait (%ss)",
-                user_id, getattr(exc, "value", "unknown"),
-            )
+            logger.warning("Premium expiry notice for user %s deferred by FloodWait (%ss)", uid, getattr(exc, "value", "unknown"))
         except Exception as exc:
             error_text = str(exc)
             if "USER_IS_BLOCKED" in error_text or "INPUT_USER_DEACTIVATED" in error_text:
                 await users_col.update_one(
-                    {"user_id": user_id},
+                    {"user_id": uid},
                     {"$set": {"premium_notice_pending": False, "premium_notice_skipped": error_text[:160]}},
                     upsert=True,
                 )
-            logger.info("Could not notify user %s about Premium: %s", user_id, exc)
+            else:
+                await users_col.update_one(
+                    {"user_id": uid},
+                    {"$set": {"premium_notice_pending": True, "premium_notice_sent": False}},
+                    upsert=True,
+                )
+            logger.info("Could not notify user %s about Premium expiry: %s", uid, exc)
 
 
 def premium_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💳 Buy Premium — ₹15 / 30 Days", callback_data="premium_buy")],
+        [InlineKeyboardButton("💎 Buy Premium", callback_data="premium_buy")],
         [InlineKeyboardButton("🎟️ Apply Coupon", callback_data="premium_coupon")],
         [InlineKeyboardButton("📅 My Subscription", callback_data="premium_status")],
     ])
 
 
 async def send_premium_required_message(message, user_id):
-    await lock_user_for_premium(user_id, notify=False)
-    user = await users_col.find_one({"user_id": user_id}) or {}
-    since = user.get("premium_required_at") or _utcnow()
+    uid = _normalize_user_id(user_id)
+    await lock_user_for_premium(uid, notify=False)
+    user = await users_col.find_one(_user_id_query(uid)) or {}
+    since = _ensure_aware_utc(user.get("premium_required_at")) or _utcnow_aware()
     deadline = since + timedelta(days=PREMIUM_GRACE_DAYS)
     text = (
         "⚠️ **Premium Subscription Required**\n\n"
         "To use Run Ads, Manage Accounts and other bot features, activate Premium.\n\n"
         "💰 **Price:** ₹15\n"
         "📅 **Validity:** 30 Days\n"
-        f"⏳ **Data cleanup after:** `{deadline.strftime('%d %b %Y %H:%M UTC')}`\n\n"
+        f"⏳ **Data cleanup after (IST):** `{_format_ist(deadline)}`\n\n"
         "Your saved accounts are kept during the 3-day grace period."
     )
     try:
@@ -2649,14 +2837,18 @@ async def send_premium_required_message(message, user_id):
 
 
 async def ensure_premium_or_prompt(callback):
-    if await has_active_premium(callback.from_user.id):
+    uid = _normalize_user_id(callback.from_user.id)
+    state = await validate_premium_subscription(uid)
+    if state.get("active"):
         return False
-    # Acknowledge blocked callbacks immediately so Telegram stops the loading spinner.
     try:
         await callback.answer()
     except Exception:
         pass
-    await lock_user_for_premium(callback.from_user.id, notify=False)
+    if state.get("db_error"):
+        await callback.message.reply("⚠️ Temporary database error. Your subscription status could not be verified; please try again.")
+        return True
+    await lock_user_for_premium(uid, notify=False)
     text = (
         "⚠️ **Premium Subscription Required**\n\n"
         "💰 Price: ₹15\n"
@@ -2673,63 +2865,100 @@ async def ensure_premium_or_prompt(callback):
     return True
 
 
-async def activate_premium(user_id, days, source, payment_id=None, coupon_code=None):
-    now = _utcnow()
-    user = await users_col.find_one({"user_id": user_id}) or {}
-    old_expiry = _ensure_naive_utc(user.get("premium_expires_at"))
-    start_from = old_expiry if old_expiry and old_expiry > now else now
-    expiry = start_from + timedelta(days=int(days))
+async def activate_premium(user_id, days, source, payment_id=None, coupon_code=None, is_custom_plan=False):
+    uid = _normalize_user_id(user_id)
+    days_int = _parse_positive_days(days)
+    if not days_int:
+        raise ValueError(f"Invalid premium days: {days}")
+
+    now = _utcnow_aware()
+    plan_name = _plan_label(days_int, is_custom=is_custom_plan or (days_int not in SUPPORTED_PLANS))
+
+    # Idempotency guard for duplicate payment callbacks / activations
+    if payment_id:
+        existing_sub = await subscriptions_col.find_one({"payment_id": payment_id, "user_id": uid})
+        if existing_sub:
+            logger.info("Duplicate activation skipped for payment_id=%s user=%s", payment_id, uid)
+            return _ensure_aware_utc(existing_sub.get("expires_at")) or now
+
+    user = await users_col.find_one(_user_id_query(uid)) or {}
+    old_expiry = _ensure_aware_utc(user.get("premium_expires_at"))
+    is_renewal = bool(old_expiry and old_expiry > now)
+    start_from = old_expiry if is_renewal else now
+    expiry = start_from + timedelta(days=days_int)
+
+    started_at = _ensure_aware_utc(user.get("premium_started_at")) if is_renewal and user.get("premium_started_at") else now
+    payment_ref = payment_id or coupon_code or source
+
     await users_col.update_one(
-        {"user_id": user_id},
+        {"user_id": uid},
         {"$set": {
-            "premium_started_at": now if not old_expiry or old_expiry <= now else user.get("premium_started_at", now),
-            "premium_expires_at": expiry,
+            "user_id": uid,
             "premium_active": True,
+            "premium_started_at": started_at,
+            "premium_expires_at": expiry,
+            "premium_plan": plan_name,
+            "premium_days": days_int,
+            "payment_status": "paid",
+            "payment_reference": payment_ref,
+            "activation_source": source,
+            "premium_notice_sent": False,
+            "premium_notice_pending": False,
+            "premium_expiry_notified_for": None,
             "premium_source": source,
             "premium_last_payment_id": payment_id,
             "premium_last_coupon": coupon_code,
-        }, "$unset": {"premium_required_at": "", "premium_required_reason": "", "premium_notice_sent": ""}},
+        }, "$unset": {"premium_required_at": "", "premium_required_reason": "", "premium_notice_skipped": ""}},
         upsert=True,
     )
     await subscriptions_col.insert_one({
-        "user_id": user_id, "days": int(days), "source": source,
-        "payment_id": payment_id, "coupon_code": coupon_code,
-        "created_at": now, "expires_at": expiry,
+        "user_id": uid,
+        "days": days_int,
+        "plan": plan_name,
+        "is_custom_plan": bool(is_custom_plan or days_int not in SUPPORTED_PLANS),
+        "source": source,
+        "payment_id": payment_id,
+        "coupon_code": coupon_code,
+        "created_at": now,
+        "expires_at": expiry,
     })
-    settings = await settings_col.find_one({"user_id": user_id}) or {}
+
+    settings = await settings_col.find_one(_user_id_query(uid)) or {}
     if settings.get("was_running_before_premium_lock") and not settings.get("manual_ads_stopped_at"):
-        ad = await ads_col.find_one({"user_id": user_id})
-        acc = await accounts_col.find_one({"user_id": user_id})
+        ad = await ads_col.find_one(_user_id_query(uid))
+        acc = await accounts_col.find_one(_user_id_query(uid))
         if ad and acc:
             await settings_col.update_one(
-                {"user_id": user_id},
+                {"user_id": uid},
                 {"$set": {"ad_status": "Running 🚀"}, "$unset": {"was_running_before_premium_lock": ""}},
                 upsert=True,
             )
-            await accounts_col.update_many({"user_id": user_id}, {"$unset": {"manual_ads_stopped_at": ""}})
-            await stop_user_workers(user_id)
-            active_workers[user_id] = asyncio.create_task(account_worker(bot, user_id))
+            await accounts_col.update_many(_user_id_query(uid), {"$unset": {"manual_ads_stopped_at": ""}})
+            await stop_user_workers(uid)
+            active_workers[uid] = asyncio.create_task(account_worker(bot, uid))
+
     try:
         await bot.send_message(
-            user_id,
+            uid,
             "🎉 **Premium Activated Successfully!**\n\n"
-            f"📅 Added: `{int(days)} days`\n"
-            f"⏳ Expiry: `{expiry.strftime('%d %b %Y %H:%M UTC')}`\n\n"
+            f"📦 Plan: `{plan_name}`\n"
+            f"📅 Added: `{days_int} days`\n"
+            f"⏳ Expiry (IST): `{_format_ist(expiry)}`\n\n"
             "Your Premium features are now unlocked.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Open Dashboard", callback_data="premium_open_dashboard")]]),
         )
     except Exception as exc:
-        logger.info("Premium activation message failed for %s: %s", user_id, exc)
+        logger.info("Premium activation message failed for %s: %s", uid, exc)
 
     if source in {"fampay_gmail", "manual_admin"}:
         try:
             payment = await payments_col.find_one({"order_id": payment_id}) or {}
-            user_info = await users_col.find_one({"user_id": user_id}) or {}
+            user_info = await users_col.find_one(_user_id_query(uid)) or {}
             first_name = user_info.get("first_name") or "User"
             last_name = user_info.get("last_name") or ""
             username = (user_info.get("username") or "").strip()
             try:
-                telegram_user = await bot.get_users(user_id)
+                telegram_user = await bot.get_users(uid)
                 first_name = telegram_user.first_name or first_name
                 last_name = telegram_user.last_name or last_name
                 username = telegram_user.username or username
@@ -2738,26 +2967,25 @@ async def activate_premium(user_id, days, source, payment_id=None, coupon_code=N
             full_name = (first_name + " " + last_name).strip()
             username_line = f"@{username}" if username else "Not Available"
             paid_amount = payment.get("amount_text") or f"{payment.get('amount', PREMIUM_PRICE):.2f}"
-            verified_at = payment.get("verified_at") or now
+            verified_at = _ensure_aware_utc(payment.get("verified_at")) or now
             admin_text = (
                 "🎉 **NEW PREMIUM SUBSCRIPTION ACTIVATED**\n\n"
-                "A user's payment has been successfully verified.\n\n"
-                "👤 **USER DETAILS**\n"
-                f"• Name: {full_name}\n"
-                f"• Username: {username_line}\n"
-                f"• User ID: `{user_id}`\n\n"
-                "💳 **PAYMENT DETAILS**\n"
-                f"• Amount Paid: ₹{paid_amount}\n"
-                "• Payment Status: ✅ Verified\n"
-                f"• Payment Method: {'UPI / FamPay' if source == 'fampay_gmail' else 'UPI / Manual Admin Review'}\n"
-                f"• Payment Reference: `{payment_id}`\n"
-                f"• Verified On: `{verified_at.strftime('%d %b %Y, %I:%M %p UTC')}`\n\n"
-                "💎 **SUBSCRIPTION DETAILS**\n"
-                f"• Plan: Premium – {int(days)} Days\n"
-                f"• Activated On: `{now.strftime('%d %b %Y, %I:%M %p UTC')}`\n"
-                f"• Expiry Date: `{expiry.strftime('%d %b %Y, %I:%M %p UTC')}`\n\n"
-                "✅ Premium access activated successfully.\n"
-                "🔔 **ADMIN NOTIFICATION – PAYMENT VERIFIED**"
+                "USER DETAILS\n"
+                f"- Name: {full_name}\n"
+                f"- Username: {username_line}\n"
+                f"- User ID: `{uid}`\n\n"
+                "PAYMENT DETAILS\n"
+                f"- Amount Paid: ₹{paid_amount}\n"
+                "- Payment Status: ✅ Verified\n"
+                f"- Payment Method: {'UPI / FamPay' if source == 'fampay_gmail' else 'UPI / Manual Admin Review'}\n"
+                f"- Payment Reference: `{payment_ref}`\n"
+                f"- Verified On (IST): `{_format_ist(verified_at)}`\n\n"
+                "SUBSCRIPTION DETAILS\n"
+                f"- Plan: {plan_name}\n"
+                f"- Total Days: {days_int}\n"
+                f"- Activated On (IST): `{_format_ist(now)}`\n"
+                f"- Expiry Date (IST): `{_format_ist(expiry)}`\n\n"
+                "Premium access activated successfully."
             )
             for admin_id in await get_all_admin_ids():
                 try:
@@ -2774,7 +3002,7 @@ def _make_order_id():
 
 
 async def _allocate_unique_amount():
-    now = _utcnow()
+    now = _utcnow_aware()
     for _ in range(150):
         paise = secrets.randbelow(99) + 1
         amount = PREMIUM_PRICE + (Decimal(paise) / Decimal("100"))
@@ -2790,12 +3018,6 @@ async def _allocate_unique_amount():
 
 
 def _premium_verification_mode(upi_id, billing=None):
-    """Use automatic Gmail verification only for the exact configured FamPay VPA.
-
-    Every other UPI ID always uses manual admin approval. Do not allow a saved
-    mode or environment override to accidentally enable auto-verification for
-    a different payment provider.
-    """
     normalized_upi = (upi_id or "").strip().lower()
     return "auto" if normalized_upi == "soniyanancy@fam" else "manual"
 
@@ -2822,7 +3044,7 @@ def _make_upi_qr_bytes(upi_id, amount, order_id):
 
 
 async def create_premium_payment(callback_or_message):
-    user_id = callback_or_message.from_user.id
+    user_id = _normalize_user_id(callback_or_message.from_user.id)
     target_message = callback_or_message.message if isinstance(callback_or_message, CallbackQuery) else callback_or_message
     billing = await settings_col.find_one({"type": "billing_config"}) or {}
     upi_id = (billing.get("upi_id") or os.getenv("FAMPAY_UPI_ID", "")).strip()
@@ -2844,7 +3066,7 @@ async def create_premium_payment(callback_or_message):
         await target_message.reply(f"❌ Could not create payment QR: `{str(exc)[:180]}`")
         return
     order_id = _make_order_id()
-    created = _utcnow()
+    created = _utcnow_aware()
     order = {
         "order_id": order_id, "user_id": user_id, "base_price": float(PREMIUM_PRICE),
         "amount": float(amount), "amount_text": amount_text, "upi_id": upi_id,
@@ -2905,7 +3127,9 @@ async def watch_premium_payment(order_id):
             current = await payments_col.find_one({"order_id": order_id, "status": "pending"})
             if not current:
                 return
-            if current.get("expires_at", _utcnow()) <= _utcnow():
+            now_utc = _utcnow_aware()
+            expires_at = _ensure_aware_utc(current.get("expires_at")) or now_utc
+            if expires_at <= now_utc:
                 await payments_col.update_one({"order_id": order_id, "status": "pending"}, {"$set": {"status": "expired"}})
                 return
             try:
@@ -2919,7 +3143,7 @@ async def watch_premium_payment(order_id):
             if matched:
                 update = await payments_col.update_one(
                     {"order_id": order_id, "status": "pending"},
-                    {"$set": {"status": "paid", "gmail_uid": matched["uid"], "verified_at": _utcnow()}},
+                    {"$set": {"status": "paid", "gmail_uid": matched["uid"], "verified_at": _utcnow_aware()}},
                 )
                 if update.modified_count:
                     await activate_premium(
@@ -2949,7 +3173,7 @@ async def premium_buy_cb(client, callback):
 @bot.on_callback_query(filters.regex(r"^premium_check_"))
 async def premium_check_cb(client, callback):
     order_id = callback.data.split("premium_check_", 1)[1]
-    order = await payments_col.find_one({"order_id": order_id, "user_id": callback.from_user.id})
+    order = await payments_col.find_one({"order_id": order_id, **_user_id_query(callback.from_user.id)})
     if not order:
         await callback.answer("Order not found", show_alert=True)
         return
@@ -2959,7 +3183,8 @@ async def premium_check_cb(client, callback):
     if order.get("verification_mode") == "manual":
         await callback.answer("Manual verification: send payment screenshot or UTR to the bot.", show_alert=True)
         return
-    if order.get("status") == "expired" or order.get("expires_at", _utcnow()) <= _utcnow():
+    expires_at = _ensure_aware_utc(order.get("expires_at")) or _utcnow_aware()
+    if order.get("status") == "expired" or expires_at <= _utcnow_aware():
         await payments_col.update_one({"order_id": order_id, "status": "pending"}, {"$set": {"status": "expired"}})
         await callback.answer("QR expired. Generate a new QR.", show_alert=True)
         await callback.message.reply("⌛ This payment QR has expired. Tap Buy Premium to create a fresh QR.", reply_markup=premium_keyboard())
@@ -2986,7 +3211,7 @@ async def manual_payment_decision_cb(client, callback):
     if decision == "accept":
         result = await payments_col.update_one(
             {"_id": order["_id"], "status": "pending"},
-            {"$set": {"status": "paid", "verified_at": _utcnow(), "verified_by": callback.from_user.id, "verification_source": "manual_admin"}},
+            {"$set": {"status": "paid", "verified_at": _utcnow_aware(), "verified_by": callback.from_user.id, "verification_source": "manual_admin"}},
         )
         if result.modified_count:
             await activate_premium(order["user_id"], int(order.get("subscription_days", PREMIUM_DAYS)), source="manual_admin", payment_id=order_id)
@@ -3011,7 +3236,7 @@ async def manual_payment_decision_cb(client, callback):
     else:
         result = await payments_col.update_one(
             {"_id": order["_id"], "status": "pending"},
-            {"$set": {"status": "rejected", "rejected_at": _utcnow(), "rejected_by": callback.from_user.id}},
+            {"$set": {"status": "rejected", "rejected_at": _utcnow_aware(), "rejected_by": callback.from_user.id}},
         )
         if result.modified_count:
             try:
@@ -3045,47 +3270,50 @@ async def manual_payment_decision_cb(client, callback):
 @bot.on_callback_query(filters.regex(r"^premium_coupon$"))
 async def premium_coupon_cb(client, callback):
     await callback.answer()
-    temp_sessions[callback.from_user.id] = {"step": "waiting_coupon_code"}
+    temp_sessions[_normalize_user_id(callback.from_user.id)] = {"step": "waiting_coupon_code"}
     await callback.message.reply("🎟️ Send your coupon code:")
 
 
 async def redeem_coupon(user_id, code):
+    uid = _normalize_user_id(user_id)
     code = (code or "").strip().upper()
-    now = _utcnow()
+    now = _utcnow_aware()
     coupon = await coupons_col.find_one({"code": code, "active": True})
     if not coupon:
         return False, "Coupon is invalid or inactive."
-    if coupon.get("expires_at") and coupon["expires_at"] <= now:
+    exp = _ensure_aware_utc(coupon.get("expires_at"))
+    if exp and exp <= now:
         return False, "Coupon has expired."
     used_by = coupon.get("used_by", [])
-    user_hash = hashlib.sha256(f"ads-coupon:{user_id}".encode()).hexdigest()
-    if user_id in used_by or user_hash in coupon.get("used_by_hashes", []):
+    user_hash = hashlib.sha256(f"ads-coupon:{uid}".encode()).hexdigest()
+    if uid in used_by or str(uid) in used_by or user_hash in coupon.get("used_by_hashes", []):
         return False, "You have already used this coupon."
-    # Legacy coupons with max_uses keep their old total-redemption cap.
     if coupon.get("max_uses") is not None:
         limit = int(coupon.get("max_uses", 1))
         used_count = int(coupon.get("used_count", 0))
         if used_count >= limit:
             return False, "Coupon usage limit reached."
         result = await coupons_col.update_one(
-            {"_id": coupon["_id"], "active": True, "used_count": used_count, "used_by": {"$ne": user_id}},
-            {"$addToSet": {"used_by": user_id}, "$inc": {"used_count": 1}},
+            {"_id": coupon["_id"], "active": True, "used_count": used_count, "used_by": {"$nin": [uid, str(uid)]}},
+            {"$addToSet": {"used_by": uid}, "$inc": {"used_count": 1}},
         )
     else:
         result = await coupons_col.update_one(
-            {"_id": coupon["_id"], "active": True, "used_by": {"$ne": user_id}},
-            {"$addToSet": {"used_by": user_id}, "$inc": {"used_count": 1}},
+            {"_id": coupon["_id"], "active": True, "used_by": {"$nin": [uid, str(uid)]}},
+            {"$addToSet": {"used_by": uid}, "$inc": {"used_count": 1}},
         )
     if not result.modified_count:
         return False, "Coupon was already redeemed by you or is no longer available."
     device_limit = max(1, min(30, int(coupon.get("max_devices", 20) or 20)))
     await users_col.update_one(
-        {"user_id": user_id},
+        {"user_id": uid},
         {"$set": {"premium_max_devices": device_limit}},
         upsert=True,
     )
-    await activate_premium(user_id, int(coupon["days"]), source="coupon", coupon_code=code)
-    return True, f"Coupon applied: {coupon['days']} Premium days added."
+    days = int(coupon["days"])
+    is_custom = bool(coupon.get("is_custom_plan") or days not in SUPPORTED_PLANS)
+    await activate_premium(uid, days, source="coupon", coupon_code=code, is_custom_plan=is_custom)
+    return True, f"Coupon applied: {days} Premium days added."
 
 
 @bot.on_callback_query(filters.regex(r"^premium_status$"))
@@ -3107,46 +3335,47 @@ async def premium_back_cb(client, callback):
 
 
 async def _delete_user_data(user_id, reason="grace_period_expired"):
-    await stop_user_workers(user_id)
-    temp_sessions.pop(user_id, None)
-    admin_states.pop(user_id, None)
-    pending_orders = await payments_col.find({"user_id": user_id, "status": "pending"}, {"order_id": 1}).to_list(length=1000)
+    uid = _normalize_user_id(user_id)
+    await stop_user_workers(uid)
+    temp_sessions.pop(uid, None)
+    admin_states.pop(uid, None)
+    pending_orders = await payments_col.find({**_user_id_query(uid), "status": "pending"}, {"order_id": 1}).to_list(length=1000)
     for order in pending_orders:
         watcher = payment_watchers.get(order.get("order_id"))
         if watcher and not watcher.done():
             watcher.cancel()
         payment_watchers.pop(order.get("order_id"), None)
-    accounts = await accounts_col.find({"user_id": user_id}).to_list(length=1000)
+    accounts = await accounts_col.find(_user_id_query(uid)).to_list(length=1000)
     telegram_ids = [a.get("telegram_user_id") for a in accounts if a.get("telegram_user_id")]
-    await welcomed_dms_col.delete_many({"owner_user_id": user_id})
+    await welcomed_dms_col.delete_many({"owner_user_id": uid})
     if telegram_ids:
         await welcomed_dms_col.delete_many({"userbot_id": {"$in": telegram_ids}})
     phones = {_normalize_phone_number(a.get("phone", "")) for a in accounts if _normalize_phone_number(a.get("phone", ""))}
-    await accounts_col.delete_many({"user_id": user_id})
-    await ads_col.delete_many({"user_id": user_id})
-    await settings_col.delete_many({"user_id": user_id})
-    await welcome_col.delete_many({"user_id": user_id})
-    await subscriptions_col.delete_many({"user_id": user_id})
-    await payments_col.delete_many({"user_id": user_id})
-    user_hash = hashlib.sha256(f"ads-coupon:{user_id}".encode()).hexdigest()
+    await accounts_col.delete_many(_user_id_query(uid))
+    await ads_col.delete_many(_user_id_query(uid))
+    await settings_col.delete_many(_user_id_query(uid))
+    await welcome_col.delete_many(_user_id_query(uid))
+    await subscriptions_col.delete_many(_user_id_query(uid))
+    await payments_col.delete_many(_user_id_query(uid))
+    user_hash = hashlib.sha256(f"ads-coupon:{uid}".encode()).hexdigest()
     await coupons_col.update_many(
-        {"used_by": user_id},
-        {"$pull": {"used_by": user_id}, "$addToSet": {"used_by_hashes": user_hash}},
+        {"used_by": uid},
+        {"$pull": {"used_by": uid}, "$addToSet": {"used_by_hashes": user_hash}},
     )
-    await users_col.delete_many({"user_id": user_id})
+    await users_col.delete_many(_user_id_query(uid))
     if phones:
         cfg = await settings_col.find_one({"type": "global_text"}) or {}
         selected = [x for x in cfg.get("selected_phones", []) if _normalize_phone_number(x) not in phones]
         await settings_col.update_one({"type": "global_text"}, {"$set": {"selected_phones": selected}}, upsert=True)
-    logger.warning("Deleted all saved data for user %s (%s)", user_id, reason)
+    logger.warning("Deleted all saved data for user %s (%s)", uid, reason)
 
 
 async def _delete_inactive_account(account):
-    user_id = account.get("user_id")
+    user_id = _normalize_user_id(account.get("user_id"))
     account_id = account.get("_id")
     phone = _normalize_phone_number(account.get("phone", ""))
     telegram_id = account.get("telegram_user_id")
-    await accounts_col.delete_one({"_id": account_id, "user_id": user_id})
+    await accounts_col.delete_one({"_id": account_id, **_user_id_query(user_id)})
     if telegram_id:
         await welcomed_dms_col.delete_many({"userbot_id": telegram_id})
     if phone:
@@ -3168,21 +3397,23 @@ async def premium_notification_loop():
             if not user:
                 await asyncio.sleep(10)
                 continue
-            uid = user.get("user_id")
+            uid = _normalize_user_id(user.get("user_id"))
             if not isinstance(uid, int):
                 await users_col.update_one({"_id": user["_id"]}, {"$set": {"premium_notice_pending": False}})
                 continue
             try:
                 await bot.send_message(
                     uid,
-                    "⚠️ **Premium Subscription Required**\n\n"
-                    "Your running advertisements have been stopped.\n"
-                    "Purchase Premium for ₹15 / 30 Days or redeem an admin coupon.\n\n"
-                    "You have 3 days to activate Premium before saved bot data is cleaned up.",
-                    reply_markup=premium_keyboard(),
+                    "⚠️ **PREMIUM SUBSCRIPTION EXPIRED**\n\n"
+                    "Your Premium subscription has ended.\n\n"
+                    "Your Premium access is now inactive.\n\n"
+                    "To continue using Premium features, renew your subscription.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("💎 Buy Premium", callback_data="premium_buy")],
+                    ]),
                 )
                 await users_col.update_one(
-                    {"user_id": uid},
+                    {"_id": user["_id"]},
                     {"$set": {"premium_notice_pending": False, "premium_notice_sent": True},
                      "$unset": {"premium_notice_skipped": ""}},
                 )
@@ -3195,7 +3426,7 @@ async def premium_notification_loop():
                 error_text = str(exc)
                 if "USER_IS_BLOCKED" in error_text or "INPUT_USER_DEACTIVATED" in error_text:
                     await users_col.update_one(
-                        {"user_id": uid},
+                        {"_id": user["_id"]},
                         {"$set": {"premium_notice_pending": False, "premium_notice_skipped": error_text[:160]}},
                     )
                 else:
@@ -3211,27 +3442,53 @@ async def premium_notification_loop():
 async def subscription_maintenance_loop():
     while True:
         try:
-            now = _utcnow()
-            expired_users = users_col.find({"premium_expires_at": {"$lte": now, "$exists": True}})
-            async for user in expired_users:
-                uid = user.get("user_id")
+            now = _utcnow_aware()
+            try:
+                expired_cursor = users_col.find({"premium_expires_at": {"$exists": True, "$ne": None}})
+                expired_users = await expired_cursor.to_list(length=5000)
+            except PyMongoError as db_err:
+                logger.warning("Subscription maintenance DB query failed; skipping cycle safely: %s", db_err)
+                await asyncio.sleep(30)
+                continue
+
+            for user in expired_users:
+                uid = _normalize_user_id(user.get("user_id"))
                 if uid is None:
                     continue
-                exp = _ensure_naive_utc(user.get("premium_expires_at"))
+                exp = _ensure_aware_utc(user.get("premium_expires_at"))
                 if not exp or exp > now:
                     continue
-                await lock_user_for_premium(uid, notify=True, reason="Subscription expired")
-                await users_col.update_one({"user_id": uid}, {"$set": {"premium_active": False}, "$unset": {"premium_expires_at": ""}})
+                exp_marker = exp.isoformat()
+                already_notified = (user.get("premium_expiry_notified_for") == exp_marker)
+                # Preserve premium_expires_at permanently; only mark inactive & notify once.
+                await users_col.update_one(
+                    {"_id": user["_id"]},
+                    {"$set": {"premium_active": False, "payment_status": "expired"}},
+                )
+                if not already_notified:
+                    await lock_user_for_premium(uid, notify=True, reason="Subscription expired")
+                    await users_col.update_one(
+                        {"_id": user["_id"]},
+                        {"$set": {"premium_expiry_notified_for": exp_marker, "premium_notice_sent": True}},
+                    )
+                else:
+                    await lock_user_for_premium(uid, notify=False, reason="Subscription expired")
 
             grace_cutoff = now - timedelta(days=PREMIUM_GRACE_DAYS)
-            due_users = users_col.find({"premium_required_at": {"$lte": grace_cutoff}, "premium_expires_at": {"$exists": False}})
-            async for user in due_users:
-                await _delete_user_data(user["user_id"])
+            try:
+                due_users = await users_col.find({
+                    "premium_required_at": {"$lte": grace_cutoff},
+                    "$or": [{"premium_expires_at": {"$exists": False}}, {"premium_expires_at": None}],
+                }).to_list(length=500)
+                for user in due_users:
+                    await _delete_user_data(user["user_id"])
 
-            inactive_cutoff = now - timedelta(days=INACTIVE_ACCOUNT_DAYS)
-            inactive_accounts = accounts_col.find({"manual_ads_stopped_at": {"$lte": inactive_cutoff}})
-            async for account in inactive_accounts:
-                await _delete_inactive_account(account)
+                inactive_cutoff = now - timedelta(days=INACTIVE_ACCOUNT_DAYS)
+                inactive_accounts = await accounts_col.find({"manual_ads_stopped_at": {"$lte": inactive_cutoff}}).to_list(length=500)
+                for account in inactive_accounts:
+                    await _delete_inactive_account(account)
+            except PyMongoError as db_err:
+                logger.warning("Grace/inactive cleanup skipped due to DB error: %s", db_err)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -3240,79 +3497,82 @@ async def subscription_maintenance_loop():
 
 
 async def initialize_subscription_system():
-    # Indexes keep hot-path lookups responsive as users/accounts grow.
-    await users_col.create_index("user_id")
-    await accounts_col.create_index([("user_id", 1)])
-    await ads_col.create_index([("user_id", 1)])
-    await settings_col.create_index([("user_id", 1)])
-    await welcome_col.create_index([("user_id", 1)])
-    await accounts_col.create_index([("user_id", 1), ("manual_ads_stopped_at", 1)])
-    await payments_col.create_index("order_id", unique=True)
-    await payments_col.create_index([("amount_text", 1), ("created_at", -1)])
-    await coupons_col.create_index("code", unique=True)
-    await subscriptions_col.create_index([("user_id", 1), ("created_at", -1)])
+    global subscription_maintenance_task
+    try:
+        await users_col.create_index("user_id")
+        await users_col.create_index([("premium_expires_at", 1), ("premium_active", 1)])
+        await accounts_col.create_index([("user_id", 1)])
+        await ads_col.create_index([("user_id", 1)])
+        await settings_col.create_index([("user_id", 1)])
+        await welcome_col.create_index([("user_id", 1)])
+        await accounts_col.create_index([("user_id", 1), ("manual_ads_stopped_at", 1)])
+        await payments_col.create_index("order_id", unique=True)
+        await payments_col.create_index([("amount_text", 1), ("created_at", -1)])
+        await coupons_col.create_index("code", unique=True)
+        await subscriptions_col.create_index([("user_id", 1), ("created_at", -1)])
+    except PyMongoError as exc:
+        logger.warning("Index creation skipped during transient DB outage: %s", exc)
 
-    rollout = await settings_col.find_one({"type": "premium_rollout"})
-    if not rollout or not rollout.get("done"):
-        old_ids = set()
-        async for user in users_col.find({}, {"user_id": 1}):
-            if isinstance(user.get("user_id"), int):
-                old_ids.add(user["user_id"])
-        async for item in accounts_col.aggregate([{"$group": {"_id": "$user_id"}}]):
-            if isinstance(item.get("_id"), int):
-                old_ids.add(item["_id"])
-        for uid in old_ids:
-            if not await has_active_premium(uid):
-                await lock_user_for_premium(uid, notify=False, reason="New paid subscription rollout")
-                await users_col.update_one(
-                    {"user_id": uid},
-                    {"$set": {"premium_notice_pending": True}},
-                    upsert=True,
-                )
-        await settings_col.update_one(
-            {"type": "premium_rollout"},
-            {"$set": {"type": "premium_rollout", "done": True, "completed_at": _utcnow()}},
-            upsert=True,
-        )
+    now_utc = _utcnow_aware()
+    try:
+        rollout = await settings_col.find_one({"type": "premium_rollout"})
+        if not rollout or not rollout.get("done"):
+            old_ids = set()
+            async for user in users_col.find({}, {"user_id": 1}):
+                uid = _normalize_user_id(user.get("user_id"))
+                if isinstance(uid, int):
+                    old_ids.add(uid)
+            async for item in accounts_col.aggregate([{"$group": {"_id": "$user_id"}}]):
+                uid = _normalize_user_id(item.get("_id"))
+                if isinstance(uid, int):
+                    old_ids.add(uid)
+            for uid in old_ids:
+                if not await has_active_premium(uid):
+                    await lock_user_for_premium(uid, notify=False, reason="New paid subscription rollout")
+                    await users_col.update_one(
+                        {"user_id": uid},
+                        {"$set": {"premium_notice_pending": True}},
+                        upsert=True,
+                    )
+            await settings_col.update_one(
+                {"type": "premium_rollout"},
+                {"$set": {"type": "premium_rollout", "done": True, "completed_at": now_utc}},
+                upsert=True,
+            )
 
-    # Queue one Premium notice for unpaid users; delivery is handled at a safe pace.
-    async for unpaid in users_col.find(
-        {"premium_expires_at": {"$exists": False}, "premium_notice_sent": {"$ne": True},
-         "premium_notice_skipped": {"$exists": False}},
-        {"user_id": 1},
-    ):
-        uid = unpaid.get("user_id")
-        if isinstance(uid, int):
-            await users_col.update_one({"user_id": uid}, {"$set": {"premium_notice_pending": True}})
+        async for order in payments_col.find({"status": "pending", "expires_at": {"$gt": now_utc}}).limit(100):
+            order_id = order.get("order_id")
+            if order_id and order_id not in payment_watchers:
+                payment_watchers[order_id] = asyncio.create_task(watch_premium_payment(order_id))
+    except PyMongoError as exc:
+        logger.warning("Rollout/watcher recovery deferred due to DB error: %s", exc)
 
-    # Resume unexpired payment checks after a redeploy; stored Gmail UID baselines remain valid.
-    async for order in payments_col.find({"status": "pending", "expires_at": {"$gt": _utcnow()}}).limit(100):
-        order_id = order.get("order_id")
-        if order_id and order_id not in payment_watchers:
-            payment_watchers[order_id] = asyncio.create_task(watch_premium_payment(order_id))
-
-    task = asyncio.create_task(subscription_maintenance_loop())
+    if subscription_maintenance_task is None or subscription_maintenance_task.done():
+        subscription_maintenance_task = asyncio.create_task(subscription_maintenance_loop())
     logger.info("Premium subscription system initialized; payment watcher and cleanup scheduler ready")
-    return task
+    return subscription_maintenance_task
 
 
 async def _finish_coupon_generation(message, admin_user_id, max_devices):
     data = coupon_wizard_data.get(admin_user_id) or {}
-    days = int(data.get("days", 0))
-    if not 1 <= days <= 3650 or not 1 <= int(max_devices) <= 30:
+    days = _parse_positive_days(data.get("days", 0))
+    if not days or not 1 <= int(max_devices) <= 30:
         await message.reply("❌ Coupon details invalid. Please start Generate Coupon again.")
         coupon_wizard_data.pop(admin_user_id, None)
         admin_states.pop(admin_user_id, None)
         return
+    is_custom = days not in SUPPORTED_PLANS
     code = "ADS" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(8))
     await coupons_col.insert_one({
         "code": code,
         "days": days,
+        "plan": _plan_label(days, is_custom=is_custom),
+        "is_custom_plan": is_custom,
         "max_devices": int(max_devices),
         "used_count": 0,
         "used_by": [],
         "active": True,
-        "created_at": _utcnow(),
+        "created_at": _utcnow_aware(),
         "expires_at": None,
     })
     coupon_wizard_data.pop(admin_user_id, None)
@@ -3327,48 +3587,46 @@ async def _finish_coupon_generation(message, admin_user_id, max_devices):
 
 
 async def create_coupon_from_admin(message, input_text):
-    # Backward-compatible helper for legacy callers; the new admin UI uses buttons.
     parts = (input_text or "").strip().split()
     if len(parts) < 2:
         await message.reply("Use the Generate Coupon buttons to select validity and devices.")
         return
+    days = _parse_positive_days(parts[0])
     try:
-        days, max_devices = int(parts[0]), int(parts[1])
+        max_devices = int(parts[1])
     except ValueError:
         await message.reply("❌ Invalid coupon values.")
         return
-    admin_user_id = message.from_user.id
+    if not days:
+        await message.reply("❌ Coupon days must be a positive integer.")
+        return
+    admin_user_id = _normalize_user_id(message.from_user.id)
     coupon_wizard_data[admin_user_id] = {"days": days}
     await _finish_coupon_generation(message, admin_user_id, max_devices)
 
 
 # --- Startup Worker Recovery Hook ---
 async def restore_active_workers():
-    """Start saved campaigns for every user with a hosted account and ad.
-
-    Called explicitly after bot.start(), so recovery does not depend on an
-    incoming Telegram update. A manual Stop remains effective until restart.
-    """
     started = 0
     skipped = 0
     try:
         cursor = accounts_col.aggregate([{"$group": {"_id": "$user_id"}}])
         async for entry in cursor:
-            user_id = entry.get("_id")
+            user_id = _normalize_user_id(entry.get("_id"))
             if not isinstance(user_id, int):
                 skipped += 1
                 continue
             if not await has_active_premium(user_id):
                 skipped += 1
                 continue
-            settings = await settings_col.find_one({"user_id": user_id}) or {}
+            settings = await settings_col.find_one(_user_id_query(user_id)) or {}
             if settings.get("manual_ads_stopped_at"):
                 skipped += 1
                 continue
-            if await accounts_col.find_one({"user_id": user_id, "manual_ads_stopped_at": {"$exists": True}}):
+            if await accounts_col.find_one({**_user_id_query(user_id), "manual_ads_stopped_at": {"$exists": True}}):
                 skipped += 1
                 continue
-            ad = await ads_col.find_one({"user_id": user_id})
+            ad = await ads_col.find_one(_user_id_query(user_id))
             if not ad or not ad.get("text"):
                 skipped += 1
                 continue
@@ -3394,8 +3652,6 @@ async def main():
     flask_thread.start()
 
     print("Bot is starting...")
-    # Telegram may temporarily rate-limit bot authorization after repeated starts.
-    # Keep this process alive and retry only after Telegram's requested wait.
     while True:
         try:
             await bot.start()
